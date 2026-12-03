@@ -31,7 +31,7 @@ Faylları pəncərəyə sürüşdürüb buraxanda da həmin qovluğa köçürül
 | Sistem | Fayl |
 |---|---|
 | Windows 10/11 | `LiteMusic-windows-x64.zip` → içindəki `Lite Music.exe` (quraşdırma lazım deyil) |
-| macOS 11+ (Intel və Apple Silicon) | `LiteMusic-macos-universal.dmg` → Lite Music-i Applications-a sürüşdür |
+| macOS 11+ (Intel və Apple Silicon) | `LiteMusic-macos-universal.dmg` (və ya `.zip`) → Lite Music-i Applications-a sürüşdür |
 | Linux | `LiteMusic-linux-x64.AppImage` (və ya `.tar.gz`) |
 
 > Proqram imzalanmayıb. **Windows**: "SmartScreen" çıxsa → *More info → Run anyway*.
