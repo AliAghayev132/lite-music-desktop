@@ -1,0 +1,853 @@
+//! Proqramın vəziyyəti və məntiqi: kitabxana, növbə, oynatma, taymer, şəkil keşi, saxlama.
+//! Çəkmə (UI) hissəsi ui.rs-dədir.
+
+use crate::library::{self, Scan, Track};
+use crate::player::Engine;
+use crate::state::{Playlist, Repeat, Saved};
+use crate::youtube::Downloader;
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum View {
+    Songs,
+    Albums,
+    Album(String),
+    Artists,
+    Artist(String),
+    Folders,
+    Folder(String),
+    Favorites,
+    Playlist(usize),
+    NowPlaying,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Modal {
+    Eq,
+    Timer,
+    YouTube,
+    Settings,
+    NewPlaylist { name: String, add: Vec<String> },
+    Rename { idx: usize, name: String },
+    DeletePlaylist(usize),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sleep {
+    At(Instant),
+    EndOfSong,
+}
+
+pub struct App {
+    pub s: Saved,
+    pub tracks: Vec<Track>,
+    pub by_rel: HashMap<String, usize>,
+    scan_rx: Option<Receiver<Scan>>,
+    pub scanning: bool,
+    last_scan: Instant,
+
+    pub engine: Engine,
+    /// Hazırda yüklənmiş mahnı (nisbi yol).
+    pub current: Option<String>,
+    /// Qarışdırmadan əvvəlki sıra — qarışdırma söndürüləndə bərpa olunur.
+    orig_queue: Option<Vec<String>>,
+    pub error: Option<String>,
+
+    pub view: View,
+    pub back: Vec<View>,
+    pub search: String,
+    pub modal: Option<Modal>,
+    pub sleep: Option<Sleep>,
+    pub toast: Option<(String, Instant)>,
+
+    pub art: Art,
+    pub dl: Downloader,
+    pub yt_url: String,
+    pub yt_playlist: bool,
+
+    dirty: Option<Instant>,
+    last_pos_save: Instant,
+    pub media: Option<crate::media::Media>,
+    /// Albom/ifaçı/qovluq qrupları — kitabxana dəyişəndə yenidən hesablanır.
+    pub groups: Option<std::rc::Rc<crate::ui::Groups>>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> App {
+        let ctx = cc.egui_ctx.clone();
+        egui_extras::install_image_loaders(&ctx);
+        ctx.set_fonts(crate::fonts::definitions());
+        crate::theme::apply(&ctx);
+
+        let s = Saved::load();
+        crate::i18n::set(s.lang);
+        let eq = crate::eq::EqShared::new(s.eq_on, s.eq_gains);
+        let engine = Engine::new(eq, if s.muted { 0.0 } else { s.volume });
+        let tracks = library::load_cache(&s.music_dir);
+        let c2 = ctx.clone();
+        let mut app = App {
+            by_rel: HashMap::new(),
+            tracks,
+            scan_rx: None,
+            scanning: false,
+            last_scan: Instant::now(),
+            engine,
+            current: None,
+            orig_queue: None,
+            error: None,
+            view: View::Songs,
+            back: Vec::new(),
+            search: String::new(),
+            modal: None,
+            sleep: None,
+            toast: None,
+            art: Art::new(ctx.clone()),
+            dl: Downloader::new(move || c2.request_repaint()),
+            yt_url: String::new(),
+            yt_playlist: false,
+            dirty: None,
+            last_pos_save: Instant::now(),
+            media: crate::media::Media::new(cc),
+            groups: None,
+            s,
+        };
+        app.reindex();
+        app.rescan();
+        // Son mahnını bərpa et (pauzada, qaldığı yerdən)
+        if let Some(rel) = app.s.queue.get(app.s.queue_pos).cloned() {
+            if app.by_rel.contains_key(&rel) {
+                let pos = app.s.position;
+                app.load(&rel, pos, false);
+            }
+        }
+        app
+    }
+
+    fn reindex(&mut self) {
+        self.by_rel = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.rel.clone(), i))
+            .collect();
+        self.groups = None;
+    }
+
+    pub fn track(&self, rel: &str) -> Option<&Track> {
+        self.by_rel.get(rel).map(|&i| &self.tracks[i])
+    }
+
+    // ------------------------------------------------------------ kitabxana
+
+    pub fn rescan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.last_scan = Instant::now();
+        let root = self.s.music_dir.clone();
+        let old = self.tracks.clone();
+        let (tx, rx) = channel();
+        self.scan_rx = Some(rx);
+        let ctx = self.art.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&root);
+            let sc = library::scan(&root, &old);
+            if sc.changed {
+                library::save_cache(&root, &sc.tracks);
+            }
+            let _ = tx.send(sc);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_scan(&mut self) {
+        if let Some(rx) = &self.scan_rx {
+            if let Ok(sc) = rx.try_recv() {
+                self.scanning = false;
+                self.scan_rx = None;
+                if sc.changed {
+                    self.tracks = sc.tracks;
+                    self.reindex();
+                    // İlk açılışda keş yox idisə — son mahnını indi bərpa et
+                    if self.current.is_none() {
+                        if let Some(rel) = self.s.queue.get(self.s.queue_pos).cloned() {
+                            if self.by_rel.contains_key(&rel) {
+                                let pos = self.s.position;
+                                self.load(&rel, pos, false);
+                            }
+                        }
+                    }
+                    // Silinmiş faylları növbədən çıxar
+                    let cur = self.current.clone();
+                    let before = self.s.queue.len();
+                    let keep: Vec<String> = self
+                        .s
+                        .queue
+                        .iter()
+                        .filter(|r| self.by_rel.contains_key(*r) || Some(*r) == cur.as_ref())
+                        .cloned()
+                        .collect();
+                    if keep.len() != before {
+                        self.s.queue = keep;
+                        self.s.queue_pos = cur
+                            .and_then(|c| self.s.queue.iter().position(|r| *r == c))
+                            .unwrap_or(0);
+                        self.mark_dirty();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_music_dir(&mut self, dir: PathBuf) {
+        self.engine.stop();
+        self.current = None;
+        self.s.music_dir = dir;
+        self.s.queue.clear();
+        self.s.queue_pos = 0;
+        self.tracks = library::load_cache(&self.s.music_dir);
+        self.reindex();
+        self.art.clear();
+        self.mark_dirty();
+        self.rescan();
+    }
+
+    /// Faylları musiqi qovluğuna kopyalayır (sürüşdürüb buraxma və "Musiqi əlavə et").
+    pub fn import(&mut self, files: Vec<PathBuf>) {
+        let root = self.s.music_dir.clone();
+        let mut n = 0;
+        for f in files {
+            if f.is_dir() {
+                // Qovluq atılıbsa, adı ilə birlikdə köçür
+                let base = f.file_name().map(PathBuf::from).unwrap_or_default();
+                for e in walkdir::WalkDir::new(&f).into_iter().filter_map(Result::ok) {
+                    if e.file_type().is_file() && library::is_audio(e.path()) {
+                        let rel = e.path().strip_prefix(&f).unwrap_or(e.path());
+                        if copy_unique(e.path(), &root.join(&base).join(rel)) {
+                            n += 1;
+                        }
+                    }
+                }
+            } else if library::is_audio(&f) {
+                if f.starts_with(&root) {
+                    continue;
+                }
+                if let Some(name) = f.file_name() {
+                    if copy_unique(&f, &root.join(name)) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if n > 0 {
+            self.notify(format!(
+                "{n} {}",
+                crate::i18n::t("mahnı əlavə olundu", "songs added")
+            ));
+            self.rescan();
+        } else {
+            self.notify(crate::i18n::t("Musiqi faylı tapılmadı", "No music files found").into());
+        }
+    }
+
+    // ------------------------------------------------------------ oynatma
+
+    fn load(&mut self, rel: &str, start: f64, play: bool) -> bool {
+        let path = self
+            .s
+            .music_dir
+            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        match self.engine.load(&path, start, play) {
+            Ok(()) => {
+                self.current = Some(rel.to_string());
+                self.error = None;
+                self.art.want_big(&self.s.music_dir, rel);
+                self.update_media();
+                true
+            }
+            Err(e) => {
+                self.current = Some(rel.to_string());
+                self.art.want_big(&self.s.music_dir, rel);
+                self.error = Some(e.clone());
+                self.notify(format!("{}: {e}", crate::i18n::t("Oxunmadı", "Can't play")));
+                false
+            }
+        }
+    }
+
+    /// Siyahını növbəyə qoyub `idx`-dən başlayır.
+    pub fn play_list(&mut self, list: Vec<String>, idx: usize) {
+        if list.is_empty() {
+            return;
+        }
+        self.orig_queue = None;
+        self.s.queue = list;
+        self.s.queue_pos = idx.min(self.s.queue.len() - 1);
+        if self.s.shuffle {
+            self.shuffle_rest(true);
+        }
+        let rel = self.s.queue[self.s.queue_pos].clone();
+        self.load(&rel, 0.0, true);
+        self.mark_dirty();
+    }
+
+    pub fn shuffle_play(&mut self, list: Vec<String>) {
+        if list.is_empty() {
+            return;
+        }
+        self.s.shuffle = true;
+        let start = fastrand::usize(..list.len());
+        self.play_list(list, start);
+    }
+
+    /// Cari mahnıdan sonrakıları qarışdırır (orijinal sıra yadda qalır).
+    fn shuffle_rest(&mut self, from_start: bool) {
+        self.orig_queue = Some(self.s.queue.clone());
+        let pos = self.s.queue_pos;
+        if from_start {
+            // Seçilən mahnı birinci, qalanları qarışıq
+            let cur = self.s.queue.remove(pos);
+            fastrand::shuffle(&mut self.s.queue);
+            self.s.queue.insert(0, cur);
+            self.s.queue_pos = 0;
+        } else if pos + 1 < self.s.queue.len() {
+            fastrand::shuffle(&mut self.s.queue[pos + 1..]);
+        }
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        self.s.shuffle = !self.s.shuffle;
+        if self.s.shuffle {
+            self.shuffle_rest(false);
+        } else if let Some(orig) = self.orig_queue.take() {
+            let cur = self.current.clone();
+            self.s.queue = orig;
+            self.s.queue_pos = cur
+                .and_then(|c| self.s.queue.iter().position(|r| *r == c))
+                .unwrap_or(0);
+        }
+        self.mark_dirty();
+    }
+
+    pub fn cycle_repeat(&mut self) {
+        self.s.repeat = match self.s.repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        };
+        self.mark_dirty();
+    }
+
+    pub fn toggle(&mut self) {
+        if self.engine.is_playing() {
+            self.engine.pause();
+        } else if self.current.is_some() && !self.engine.finished() && self.error.is_none() {
+            self.engine.play();
+        } else if let Some(rel) = self.s.queue.get(self.s.queue_pos).cloned() {
+            self.load(&rel, 0.0, true);
+        } else if !self.tracks.is_empty() {
+            let all = self.tracks.iter().map(|t| t.rel.clone()).collect();
+            self.play_list(all, 0);
+        }
+        self.update_media();
+    }
+
+    pub fn next(&mut self, auto: bool) {
+        if self.s.queue.is_empty() {
+            return;
+        }
+        if auto && self.s.repeat == Repeat::One {
+            if let Some(rel) = self.current.clone() {
+                self.load(&rel, 0.0, true);
+            }
+            return;
+        }
+        let mut pos = self.s.queue_pos + 1;
+        if pos >= self.s.queue.len() {
+            if self.s.repeat == Repeat::Off && auto {
+                // Növbə bitdi: dayan, başa qayıt
+                self.engine.mark_unloaded();
+                self.s.queue_pos = 0;
+                let rel = self.s.queue[0].clone();
+                self.load(&rel, 0.0, false);
+                self.mark_dirty();
+                return;
+            }
+            pos = 0;
+        }
+        self.s.queue_pos = pos;
+        let rel = self.s.queue[pos].clone();
+        self.load(&rel, 0.0, true);
+        self.mark_dirty();
+    }
+
+    pub fn prev(&mut self) {
+        // 3 saniyədən çox çalıbsa — mahnının əvvəlinə
+        if self.engine.position() > 3.0 || self.s.queue.is_empty() {
+            self.engine.seek(0.0);
+            return;
+        }
+        self.s.queue_pos = if self.s.queue_pos == 0 {
+            self.s.queue.len() - 1
+        } else {
+            self.s.queue_pos - 1
+        };
+        let rel = self.s.queue[self.s.queue_pos].clone();
+        self.load(&rel, 0.0, true);
+        self.mark_dirty();
+    }
+
+    pub fn jump(&mut self, pos: usize) {
+        if pos < self.s.queue.len() {
+            self.s.queue_pos = pos;
+            let rel = self.s.queue[pos].clone();
+            self.load(&rel, 0.0, true);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn play_next(&mut self, rels: Vec<String>) {
+        if self.s.queue.is_empty() {
+            self.play_list(rels, 0);
+            return;
+        }
+        let at = (self.s.queue_pos + 1).min(self.s.queue.len());
+        for (i, r) in rels.into_iter().enumerate() {
+            self.s.queue.insert(at + i, r);
+        }
+        self.notify(crate::i18n::t("Növbəti oynanacaq", "Will play next").into());
+        self.mark_dirty();
+    }
+
+    pub fn enqueue(&mut self, rels: Vec<String>) {
+        let was_empty = self.s.queue.is_empty();
+        self.s.queue.extend(rels);
+        if was_empty && !self.s.queue.is_empty() {
+            self.s.queue_pos = 0;
+            let rel = self.s.queue[0].clone();
+            self.load(&rel, 0.0, false);
+        }
+        self.notify(crate::i18n::t("Növbəyə əlavə olundu", "Added to queue").into());
+        self.mark_dirty();
+    }
+
+    pub fn queue_remove(&mut self, i: usize) {
+        if i >= self.s.queue.len() {
+            return;
+        }
+        self.s.queue.remove(i);
+        if i < self.s.queue_pos {
+            self.s.queue_pos -= 1;
+        } else if i == self.s.queue_pos {
+            if self.s.queue.is_empty() {
+                self.engine.stop();
+                self.current = None;
+                self.s.queue_pos = 0;
+            } else {
+                self.s.queue_pos = self.s.queue_pos.min(self.s.queue.len() - 1);
+                let rel = self.s.queue[self.s.queue_pos].clone();
+                let play = self.engine.is_playing();
+                self.load(&rel, 0.0, play);
+            }
+        }
+        self.mark_dirty();
+    }
+
+    pub fn queue_move(&mut self, i: usize, up: bool) {
+        let j = if up { i.wrapping_sub(1) } else { i + 1 };
+        if i >= self.s.queue.len() || j >= self.s.queue.len() {
+            return;
+        }
+        self.s.queue.swap(i, j);
+        if self.s.queue_pos == i {
+            self.s.queue_pos = j;
+        } else if self.s.queue_pos == j {
+            self.s.queue_pos = i;
+        }
+        self.mark_dirty();
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.current
+            .as_deref()
+            .and_then(|r| self.track(r))
+            .map(|t| t.secs)
+            .unwrap_or(0.0)
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        self.s.volume = v.clamp(0.0, 1.0);
+        self.s.muted = false;
+        self.engine.set_volume(self.s.volume);
+        self.mark_dirty();
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.s.muted = !self.s.muted;
+        self.engine
+            .set_volume(if self.s.muted { 0.0 } else { self.s.volume });
+        self.mark_dirty();
+    }
+
+    pub fn apply_eq(&mut self) {
+        self.engine.eq.set(self.s.eq_on, &self.s.eq_gains);
+        self.mark_dirty();
+    }
+
+    // ------------------------------------------------------------ sevimlilər / pleylistlər
+
+    pub fn is_fav(&self, rel: &str) -> bool {
+        self.s.favorites.contains(rel)
+    }
+
+    pub fn toggle_fav(&mut self, rel: &str) {
+        if !self.s.favorites.remove(rel) {
+            self.s.favorites.insert(rel.to_string());
+        }
+        self.mark_dirty();
+    }
+
+    pub fn create_playlist(&mut self, name: &str, add: Vec<String>) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if self
+            .s
+            .playlists
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            self.notify(
+                crate::i18n::t("Bu adla pleylist var", "A playlist with this name exists").into(),
+            );
+            return false;
+        }
+        self.s.playlists.push(Playlist {
+            name: name.to_string(),
+            tracks: add,
+        });
+        self.mark_dirty();
+        true
+    }
+
+    pub fn add_to_playlist(&mut self, idx: usize, rels: Vec<String>) {
+        let Some(p) = self.s.playlists.get_mut(idx) else {
+            return;
+        };
+        let mut added = 0;
+        for r in rels {
+            if !p.tracks.contains(&r) {
+                p.tracks.push(r);
+                added += 1;
+            }
+        }
+        let name = p.name.clone();
+        self.notify(if added == 0 {
+            crate::i18n::t("Artıq pleylistdədir", "Already in the playlist").into()
+        } else {
+            format!("{} → {name}", crate::i18n::t("Əlavə olundu", "Added"))
+        });
+        self.mark_dirty();
+    }
+
+    // ------------------------------------------------------------ köməkçilər
+
+    pub fn notify(&mut self, s: String) {
+        self.toast = Some((s, Instant::now()));
+    }
+
+    pub fn mark_dirty(&mut self) {
+        if self.dirty.is_none() {
+            self.dirty = Some(Instant::now());
+        }
+    }
+
+    pub fn save_now(&mut self) {
+        self.s.position = self.engine.position();
+        self.s.save();
+        self.dirty = None;
+    }
+
+    pub fn go(&mut self, v: View) {
+        if self.view != v {
+            self.back.push(std::mem::replace(&mut self.view, v));
+            if self.back.len() > 30 {
+                self.back.remove(0);
+            }
+        }
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some(v) = self.back.pop() {
+            self.view = v;
+        }
+    }
+
+    pub fn reveal(&self, rel: &str) {
+        let path = self
+            .s
+            .music_dir
+            .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        reveal_path(&path);
+    }
+
+    pub fn update_media(&mut self) {
+        let playing = self.engine.is_playing();
+        let pos = self.engine.position();
+        let info = self
+            .current
+            .as_deref()
+            .and_then(|r| self.track(r))
+            .map(|t| (t.title.clone(), t.artist.clone(), t.album.clone(), t.secs));
+        if let Some(m) = &mut self.media {
+            m.update(info, playing, pos);
+        }
+    }
+
+    /// Hər kadrda: skan nəticəsi, mahnının bitməsi, taymer, saxlama, media düymələri.
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.poll_scan();
+        self.art.poll();
+        while self.dl.finished.try_recv().is_ok() {
+            self.scanning = false;
+            self.scan_rx = None;
+            self.rescan();
+        }
+
+        if self.engine.finished() {
+            if self.sleep == Some(Sleep::EndOfSong) {
+                self.sleep = None;
+                self.engine.mark_unloaded();
+                if let Some(rel) = self.current.clone() {
+                    self.load(&rel, 0.0, false);
+                }
+            } else {
+                self.next(true);
+            }
+        }
+        if let Some(Sleep::At(t)) = self.sleep {
+            if Instant::now() >= t {
+                self.sleep = None;
+                self.engine.pause();
+                self.update_media();
+            }
+        }
+
+        if let Some(m) = &mut self.media {
+            for ev in m.poll() {
+                match ev {
+                    crate::media::Ev::Toggle => self.toggle(),
+                    crate::media::Ev::Play => {
+                        if !self.engine.is_playing() {
+                            self.toggle()
+                        }
+                    }
+                    crate::media::Ev::Pause => {
+                        self.engine.pause();
+                        self.update_media();
+                    }
+                    crate::media::Ev::Next => self.next(false),
+                    crate::media::Ev::Prev => self.prev(),
+                    crate::media::Ev::Seek(s) => self.engine.seek(s),
+                }
+            }
+        }
+
+        // Qovluq dəyişikliklərini tutmaq üçün arabir yüngül yenidən skan
+        if !self.scanning && self.last_scan.elapsed() > Duration::from_secs(45) {
+            self.rescan();
+        }
+        if let Some(d) = self.dirty {
+            if d.elapsed() > Duration::from_millis(800) {
+                self.save_now();
+            }
+        }
+        if self.engine.is_playing() && self.last_pos_save.elapsed() > Duration::from_secs(10) {
+            self.last_pos_save = Instant::now();
+            self.mark_dirty();
+        }
+
+        // Çalarkən saniyədə bir neçə dəfə yenilə; boş vaxt CPU işlətmə
+        if self.engine.is_playing() || self.scanning || self.dl.busy() || self.sleep.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+}
+
+fn copy_unique(src: &Path, dst: &Path) -> bool {
+    if let Some(p) = dst.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let mut target = dst.to_path_buf();
+    if target.exists() {
+        // Eyni fayl artıq varsa (eyni ölçü) — köçürmə
+        if std::fs::metadata(src).map(|m| m.len()).ok()
+            == std::fs::metadata(&target).map(|m| m.len()).ok()
+        {
+            return false;
+        }
+        let stem = dst
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let ext = dst
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut i = 2;
+        while target.exists() {
+            target = dst.with_file_name(format!("{stem} ({i}).{ext}"));
+            i += 1;
+        }
+    }
+    std::fs::copy(src, &target).is_ok()
+}
+
+pub fn reveal_path(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+// ------------------------------------------------------------ albom şəkilləri
+
+/// Şəkillər arxa axında oxunub kiçildilir; yalnız görünən olanlar yüklənir, sayı məhduddur.
+pub struct Art {
+    pub ctx: egui::Context,
+    thumbs: HashMap<String, Option<TextureHandle>>,
+    order: VecDeque<String>,
+    pending: HashSet<String>,
+    req: Sender<(String, PathBuf, u32)>,
+    res: Receiver<(String, Option<ColorImage>)>,
+    pub big: Option<(String, Option<TextureHandle>)>,
+}
+
+const THUMB: u32 = 160;
+const BIG: u32 = 640;
+const MAX_THUMBS: usize = 600;
+
+impl Art {
+    fn new(ctx: egui::Context) -> Art {
+        let (req, rx) = channel::<(String, PathBuf, u32)>();
+        let (tx, res) = channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            while let Ok((key, path, size)) = rx.recv() {
+                let img = library::read_art(&path).and_then(|b| decode(&b, size));
+                if tx.send((key, img)).is_err() {
+                    break;
+                }
+                c.request_repaint();
+            }
+        });
+        Art {
+            ctx,
+            thumbs: HashMap::new(),
+            order: VecDeque::new(),
+            pending: HashSet::new(),
+            req,
+            res,
+            big: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.thumbs.clear();
+        self.order.clear();
+        self.pending.clear();
+        self.big = None;
+    }
+
+    fn poll(&mut self) {
+        while let Ok((key, img)) = self.res.try_recv() {
+            self.pending.remove(&key);
+            let tex = img.map(|i| self.ctx.load_texture(&key, i, TextureOptions::LINEAR));
+            if let Some(k) = key.strip_prefix("big:") {
+                if self.big.as_ref().map(|b| b.0 == k).unwrap_or(false) {
+                    self.big = Some((k.to_string(), tex));
+                }
+                continue;
+            }
+            self.thumbs.insert(key.clone(), tex);
+            self.order.push_back(key);
+            while self.order.len() > MAX_THUMBS {
+                if let Some(old) = self.order.pop_front() {
+                    self.thumbs.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Albom üzrə bir şəkil (eyni albomun mahnıları təkrar yüklənmir).
+    pub fn thumb(&mut self, root: &Path, t: &Track) -> Option<TextureHandle> {
+        let key = if t.album.is_empty() {
+            t.rel.clone()
+        } else {
+            t.album_key()
+        };
+        if let Some(v) = self.thumbs.get(&key) {
+            return v.clone();
+        }
+        if !self.pending.contains(&key) {
+            self.pending.insert(key.clone());
+            let _ = self.req.send((key, t.path(root), THUMB));
+        }
+        None
+    }
+
+    fn want_big(&mut self, root: &Path, rel: &str) {
+        if self.big.as_ref().map(|b| b.0 == rel).unwrap_or(false) {
+            return;
+        }
+        self.big = Some((rel.to_string(), None));
+        let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let _ = self.req.send((format!("big:{rel}"), path, BIG));
+    }
+}
+
+fn decode(bytes: &[u8], size: u32) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    // Kvadrat kəsik (albom üz qabığı kimi), sonra kiçilt
+    let (w, h) = (img.width(), img.height());
+    let side = w.min(h);
+    let img = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    let img = if side > size {
+        img.resize_exact(size, size, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    Some(ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
+}

@@ -1,0 +1,40 @@
+[package]
+name = "lite-music"
+version = "1.0.0"
+edition = "2021"
+description = "Lite Music — sadə, sürətli musiqi pleyeri (Windows, macOS, Linux)"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "persistence"] }
+egui_extras = { version = "0.38", features = ["svg", "image"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-flac", "symphonia-vorbis", "symphonia-wav", "symphonia-alac"] }
+lofty = "0.25"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+walkdir = "2"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
+ureq = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+fastrand = "2"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
+[build-dependencies]
+winresource = "0.1"
+
+[package.metadata.winresource]
+ProductName = "Lite Music"
+FileDescription = "Lite Music"
+CompanyName = "CoreStudio"
+LegalCopyright = "© 2026 CoreStudio"

@@ -1,0 +1,2664 @@
+//! Bütün ekranlar: sol menyu, siyahılar, növbə paneli, aşağıdakı pleyer, pəncərələr (modallar).
+//! Hərəkətlər çəkmə zamanı `Act` siyahısına yığılır və kadrın sonunda tətbiq olunur.
+
+use crate::app::{App, Art, Modal, Sleep, View};
+use crate::i18n::t;
+use crate::icons::{self, Icon};
+use crate::library::Track;
+use crate::state::{Lang, Repeat};
+use crate::theme::*;
+use crate::youtube::Status;
+use eframe::egui::{
+    self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Key, Layout, Margin, Rect,
+    RichText, Sense, Stroke, TextureHandle, Ui, Vec2,
+};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+const ROW_H: f32 = 56.0;
+const Q_ROW_H: f32 = 50.0;
+
+fn bold(s: impl Into<String>, size: f32) -> RichText {
+    RichText::new(s)
+        .family(FontFamily::Name(crate::fonts::BOLD.into()))
+        .size(size)
+}
+
+/// Kadrın sonunda icra olunan hərəkətlər (borrow problemlərindən qaçmaq üçün).
+enum Act {
+    Play(Vec<String>, usize),
+    Shuffle(Vec<String>),
+    PlayNext(Vec<String>),
+    Enqueue(Vec<String>),
+    Fav(String),
+    AddTo(usize, Vec<String>),
+    NewPlaylist(Vec<String>),
+    PlRemove(usize, usize),
+    PlMove(usize, usize, bool),
+    Reveal(String),
+    Go(View),
+    Jump(usize),
+    QRemove(usize),
+    QMove(usize, bool),
+    QClear,
+    Modal(Modal),
+}
+
+// ------------------------------------------------------------ qruplaşdırma (keşlənir)
+
+pub struct Album {
+    pub name: String,
+    pub artist: String,
+    pub tracks: Vec<usize>,
+}
+
+pub struct Groups {
+    pub albums: BTreeMap<String, Album>,
+    pub artists: BTreeMap<String, (String, Vec<usize>)>,
+    pub folders: BTreeMap<String, Vec<usize>>,
+}
+
+fn groups(app: &mut App) -> Rc<Groups> {
+    if let Some(g) = &app.groups {
+        return g.clone();
+    }
+    let mut albums: BTreeMap<String, Album> = BTreeMap::new();
+    let mut artists: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
+    let mut folders: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, tr) in app.tracks.iter().enumerate() {
+        let a = albums.entry(tr.album_key()).or_insert_with(|| Album {
+            name: tr.album.clone(),
+            artist: tr.artist.clone(),
+            tracks: vec![],
+        });
+        a.tracks.push(i);
+        if !a.artist.eq_ignore_ascii_case(&tr.artist)
+            && !a.artist.is_empty()
+            && !tr.artist.is_empty()
+        {
+            a.artist = t("Müxtəlif ifaçılar", "Various artists").into();
+        }
+        let name = if tr.artist.is_empty() {
+            String::new()
+        } else {
+            tr.artist.clone()
+        };
+        artists
+            .entry(name.to_lowercase())
+            .or_insert_with(|| (name, vec![]))
+            .1
+            .push(i);
+        folders.entry(tr.folder().to_string()).or_default().push(i);
+    }
+    for a in albums.values_mut() {
+        let tr = &app.tracks;
+        a.tracks.sort_by(|x, y| {
+            tr[*x].track_no.cmp(&tr[*y].track_no).then_with(|| {
+                tr[*x]
+                    .title
+                    .to_lowercase()
+                    .cmp(&tr[*y].title.to_lowercase())
+            })
+        });
+    }
+    for f in folders.values_mut() {
+        let tr = &app.tracks;
+        f.sort_by_cached_key(|i| tr[*i].rel.to_lowercase());
+    }
+    let g = Rc::new(Groups {
+        albums,
+        artists,
+        folders,
+    });
+    app.groups = Some(g.clone());
+    g
+}
+
+fn matches(tr: &Track, q: &str) -> bool {
+    q.is_empty() || tr.search.contains(q)
+}
+
+fn unknown_artist() -> &'static str {
+    t("Naməlum ifaçı", "Unknown artist")
+}
+fn unknown_album() -> &'static str {
+    t("Naməlum albom", "Unknown album")
+}
+
+// ------------------------------------------------------------ kiçik vidcetlər
+
+fn icon_btn(ui: &mut Ui, icon: Icon, size: f32, color: Color32, tip: &str) -> egui::Response {
+    let side = size + 16.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, SURFACE3);
+    }
+    icons::image(icon, size, color)
+        .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(size)));
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if tip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tip)
+    }
+}
+
+/// Lite Music düyməsi: primary = sarı fon + qara BÖYÜK hərflər, secondary = tünd boz.
+fn button(ui: &mut Ui, text: &str, primary: bool) -> egui::Response {
+    let label = text.to_uppercase();
+    let font = FontId::new(13.0, FontFamily::Name(crate::fonts::BOLD.into()));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label, font, if primary { ON_ACCENT } else { TEXT });
+    let size = egui::vec2(galley.size().x + 36.0, 40.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = match (primary, resp.is_pointer_button_down_on(), resp.hovered()) {
+        (true, true, _) => ACCENT_DOWN,
+        (true, _, _) => ACCENT,
+        (false, true, _) => LINE,
+        (false, _, true) => LINE,
+        _ => SURFACE3,
+    };
+    ui.painter().rect_filled(rect, 0.0, bg);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, TEXT);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn section(ui: &mut Ui, text: &str) {
+    ui.label(bold(text.to_uppercase(), 11.5).color(TEXT2));
+}
+
+fn cover(ui: &mut Ui, rect: Rect, tex: Option<&TextureHandle>, fallback: Icon) {
+    match tex {
+        Some(t) => {
+            egui::Image::new(t).paint_at(ui, rect);
+        }
+        None => {
+            ui.painter().rect_filled(rect, 0.0, SURFACE3);
+            let s = rect.width() * 0.42;
+            icons::image(fallback, s, TEXT2)
+                .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(s)));
+        }
+    }
+}
+
+/// Düz (künc radiussuz) irəliləmə/səs çubuğu. Sürüşdürmə bitəndə yeni dəyəri qaytarır.
+fn bar(ui: &mut Ui, id: &str, value: f32, width: f32, live: bool) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::click_and_drag());
+    let key = ui.scope_id().with(id);
+    let mut v = value;
+    let dragging = resp.dragged() || resp.is_pointer_button_down_on();
+    if let Some(p) = resp
+        .interact_pointer_pos()
+        .filter(|_| dragging || resp.clicked())
+    {
+        v = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        ui.data_mut(|d| d.insert_temp(key, v));
+    } else if let Some(saved) = ui.data(|d| d.get_temp::<f32>(key)) {
+        v = saved;
+    }
+    let track = Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 4.0));
+    let hot = resp.hovered() || dragging;
+    ui.painter().rect_filled(track, 0.0, LINE);
+    let mut fill = track;
+    fill.set_right(track.left() + track.width() * v);
+    ui.painter()
+        .rect_filled(fill, 0.0, if hot { ACCENT } else { TEXT });
+    if hot {
+        let c = egui::pos2(fill.right(), track.center().y);
+        ui.painter().rect_filled(
+            Rect::from_center_size(c, egui::vec2(10.0, 12.0)),
+            0.0,
+            ACCENT,
+        );
+    }
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.drag_stopped() || (resp.clicked() && !resp.dragged()) {
+        ui.data_mut(|d| d.remove::<f32>(key));
+        return Some(v);
+    }
+    if live && dragging {
+        return Some(v);
+    }
+    None
+}
+
+// ------------------------------------------------------------ mahnı sətri
+
+fn track_row(
+    ui: &mut Ui,
+    art: &mut Art,
+    root: &Path,
+    tr: &Track,
+    current: bool,
+    playing: bool,
+    fav: bool,
+    index: Option<usize>,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::click());
+    let hovered = resp.hovered() || resp.context_menu_opened();
+    if hovered {
+        ui.painter().rect_filled(rect, 0.0, SURFACE2);
+    }
+    let mut x = rect.left() + 12.0;
+    if let Some(n) = index {
+        let txt = if current {
+            String::new()
+        } else {
+            format!("{n}")
+        };
+        ui.painter().text(
+            egui::pos2(x + 12.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            txt,
+            FontId::proportional(13.0),
+            TEXT2,
+        );
+        if current {
+            icons::image(
+                if playing { icons::PLAY } else { icons::PAUSE },
+                14.0,
+                ACCENT,
+            )
+            .paint_at(
+                ui,
+                Rect::from_center_size(egui::pos2(x + 12.0, rect.center().y), Vec2::splat(14.0)),
+            );
+        }
+        x += 32.0;
+    }
+    let crect = Rect::from_min_size(egui::pos2(x, rect.center().y - 20.0), Vec2::splat(40.0));
+    let tex = art.thumb(root, tr);
+    cover(ui, crect, tex.as_ref(), icons::NOTE);
+    if hovered && !current {
+        ui.painter()
+            .rect_filled(crect, 0.0, Color32::from_black_alpha(140));
+        icons::image(icons::PLAY, 18.0, TEXT).paint_at(
+            ui,
+            Rect::from_center_size(crect.center(), Vec2::splat(18.0)),
+        );
+    }
+    x = crect.right() + 14.0;
+    let right_w = 150.0;
+    let text_w = (rect.right() - right_w - x).max(60.0);
+    let title_col = if current { ACCENT } else { TEXT };
+    let painter = ui.painter_at(Rect::from_min_max(
+        egui::pos2(x, rect.top()),
+        egui::pos2(x + text_w, rect.bottom()),
+    ));
+    painter.text(
+        egui::pos2(x, rect.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        &tr.title,
+        FontId::proportional(14.5),
+        title_col,
+    );
+    let sub = match (tr.artist.is_empty(), tr.album.is_empty()) {
+        (false, false) => format!("{} · {}", tr.artist, tr.album),
+        (false, true) => tr.artist.clone(),
+        (true, false) => tr.album.clone(),
+        _ => unknown_artist().to_string(),
+    };
+    painter.text(
+        egui::pos2(x, rect.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        sub,
+        FontId::proportional(12.5),
+        TEXT2,
+    );
+    // sağ: sevimli + müddət
+    ui.painter().text(
+        egui::pos2(rect.right() - 54.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        fmt_time(tr.secs),
+        FontId::proportional(12.5),
+        TEXT2,
+    );
+    if fav {
+        icons::image(icons::HEART, 14.0, ACCENT).paint_at(
+            ui,
+            Rect::from_center_size(
+                egui::pos2(rect.right() - 118.0, rect.center().y),
+                Vec2::splat(14.0),
+            ),
+        );
+    }
+    if hovered {
+        icons::image(icons::MORE, 18.0, TEXT2).paint_at(
+            ui,
+            Rect::from_center_size(
+                egui::pos2(rect.right() - 26.0, rect.center().y),
+                Vec2::splat(18.0),
+            ),
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Sağ klik və "⋮" menyusu.
+fn track_menu(
+    ui: &mut Ui,
+    app: &App,
+    rels: &[String],
+    pl: Option<(usize, usize)>,
+    acts: &mut Vec<Act>,
+) {
+    ui.set_min_width(220.0);
+    let one = rels.len() == 1;
+    if ui.button(t("Oynat", "Play")).clicked() {
+        acts.push(Act::Play(rels.to_vec(), 0));
+        ui.close();
+    }
+    if ui.button(t("Növbəti oynat", "Play next")).clicked() {
+        acts.push(Act::PlayNext(rels.to_vec()));
+        ui.close();
+    }
+    if ui.button(t("Növbəyə əlavə et", "Add to queue")).clicked() {
+        acts.push(Act::Enqueue(rels.to_vec()));
+        ui.close();
+    }
+    ui.menu_button(t("Pleylistə əlavə et", "Add to playlist"), |ui| {
+        ui.set_min_width(200.0);
+        if ui
+            .button(format!("+ {}", t("Yeni pleylist", "New playlist")))
+            .clicked()
+        {
+            acts.push(Act::NewPlaylist(rels.to_vec()));
+            ui.close();
+        }
+        for (i, p) in app.s.playlists.iter().enumerate() {
+            if ui.button(&p.name).clicked() {
+                acts.push(Act::AddTo(i, rels.to_vec()));
+                ui.close();
+            }
+        }
+    });
+    if one {
+        let fav = app.is_fav(&rels[0]);
+        if ui
+            .button(if fav {
+                t("Sevimlilərdən çıxar", "Remove from favorites")
+            } else {
+                t("Sevimlilərə əlavə et", "Add to favorites")
+            })
+            .clicked()
+        {
+            acts.push(Act::Fav(rels[0].clone()));
+            ui.close();
+        }
+    }
+    if let Some((p, i)) = pl {
+        ui.separator();
+        if i > 0 && ui.button(t("Yuxarı", "Move up")).clicked() {
+            acts.push(Act::PlMove(p, i, true));
+            ui.close();
+        }
+        if i + 1 < app.s.playlists[p].tracks.len() && ui.button(t("Aşağı", "Move down")).clicked()
+        {
+            acts.push(Act::PlMove(p, i, false));
+            ui.close();
+        }
+        if ui
+            .button(RichText::new(t("Pleylistdən çıxar", "Remove from playlist")).color(DANGER))
+            .clicked()
+        {
+            acts.push(Act::PlRemove(p, i));
+            ui.close();
+        }
+    }
+    if one {
+        ui.separator();
+        if ui.button(t("Qovluqda göstər", "Show in folder")).clicked() {
+            acts.push(Act::Reveal(rels[0].clone()));
+            ui.close();
+        }
+        if let Some(tr) = app.track(&rels[0]) {
+            if !tr.album.is_empty() && ui.button(t("Alboma keç", "Go to album")).clicked() {
+                acts.push(Act::Go(View::Album(tr.album_key())));
+                ui.close();
+            }
+            if !tr.artist.is_empty() && ui.button(t("İfaçıya keç", "Go to artist")).clicked() {
+                acts.push(Act::Go(View::Artist(tr.artist.to_lowercase())));
+                ui.close();
+            }
+        }
+    }
+}
+
+/// Sağ klik menyusu; `open` = "⋮" basılıb (sol klik ilə də açılsın).
+fn menu_popup(resp: &egui::Response, open: bool) -> egui::Popup<'_> {
+    let p = egui::Popup::context_menu(resp);
+    if open {
+        p.open_memory(Some(egui::SetOpenCommand::Bool(true)))
+    } else {
+        p
+    }
+}
+
+/// Virtuallaşdırılmış mahnı siyahısı (on minlərlə mahnıda da axıcı).
+fn track_list(
+    ui: &mut Ui,
+    app: &mut App,
+    idx: &[usize],
+    numbered: bool,
+    pl: Option<usize>,
+    acts: &mut Vec<Act>,
+) {
+    let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
+    let playing = app.engine.is_playing();
+    let current = app.current.clone();
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show_rows(ui, ROW_H, idx.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for k in range {
+                let i = idx[k];
+                let tr = &app.tracks[i];
+                let is_cur = current.as_deref() == Some(tr.rel.as_str());
+                let fav = app.s.favorites.contains(&tr.rel);
+                let root = app.s.music_dir.clone();
+                let resp = track_row(
+                    ui,
+                    &mut app.art,
+                    &root,
+                    &app.tracks[i],
+                    is_cur,
+                    playing,
+                    fav,
+                    numbered.then_some(k + 1),
+                );
+                let more = resp.hovered()
+                    && ui.input(|inp| {
+                        inp.pointer
+                            .interact_pos()
+                            .map(|p| p.x > resp.rect.right() - 48.0)
+                            .unwrap_or(false)
+                    });
+                if resp.double_clicked() || (resp.clicked() && !more) {
+                    acts.push(Act::Play(rels.clone(), k));
+                }
+                let pl_pos = pl.map(|p| (p, k));
+                let rel = rels[k].clone();
+                menu_popup(&resp, more && resp.clicked())
+                    .show(|ui| track_menu(ui, app, &[rel], pl_pos, acts));
+            }
+        });
+}
+
+// ------------------------------------------------------------ əsas
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.tick(&ctx);
+        let mut acts: Vec<Act> = Vec::new();
+
+        keyboard(self, &ctx, &mut acts);
+
+        egui::Panel::bottom("player")
+            .exact_size(88.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(SURFACE2)
+                    .inner_margin(Margin::symmetric(16, 10)),
+            )
+            .show(ui, |ui| player_bar(ui, self, &mut acts));
+
+        egui::Panel::left("nav")
+            .exact_size(228.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgb(0x0C, 0x0C, 0x0C))
+                    .inner_margin(Margin::symmetric(12, 16)),
+            )
+            .show(ui, |ui| nav(ui, self, &mut acts));
+
+        if self.s.show_queue {
+            egui::Panel::right("queue")
+                .default_size(320.0)
+                .resizable(true)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(Color32::from_rgb(0x0C, 0x0C, 0x0C))
+                        .inner_margin(Margin::symmetric(0, 14)),
+                )
+                .show(ui, |ui| queue_panel(ui, self, &mut acts));
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(SURFACE).inner_margin(Margin {
+                left: 24,
+                right: 16,
+                top: 16,
+                bottom: 0,
+            }))
+            .show(ui, |ui| main_view(ui, self, &mut acts));
+
+        modals(&ctx, self, &mut acts);
+        drop_zone(&ctx, self);
+        toast(&ctx, self);
+
+        for a in acts {
+            apply(self, a);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_now();
+    }
+}
+
+fn apply(app: &mut App, a: Act) {
+    match a {
+        Act::Play(list, i) => app.play_list(list, i),
+        Act::Shuffle(list) => app.shuffle_play(list),
+        Act::PlayNext(r) => app.play_next(r),
+        Act::Enqueue(r) => app.enqueue(r),
+        Act::Fav(r) => app.toggle_fav(&r),
+        Act::AddTo(p, r) => app.add_to_playlist(p, r),
+        Act::NewPlaylist(r) => {
+            app.modal = Some(Modal::NewPlaylist {
+                name: String::new(),
+                add: r,
+            })
+        }
+        Act::PlRemove(p, i) => {
+            if let Some(pl) = app.s.playlists.get_mut(p) {
+                if i < pl.tracks.len() {
+                    pl.tracks.remove(i);
+                }
+            }
+            app.mark_dirty();
+        }
+        Act::PlMove(p, i, up) => {
+            if let Some(pl) = app.s.playlists.get_mut(p) {
+                let j = if up { i.wrapping_sub(1) } else { i + 1 };
+                if i < pl.tracks.len() && j < pl.tracks.len() {
+                    pl.tracks.swap(i, j);
+                }
+            }
+            app.mark_dirty();
+        }
+        Act::Reveal(r) => app.reveal(&r),
+        Act::Go(v) => {
+            app.search.clear();
+            app.go(v)
+        }
+        Act::Jump(i) => app.jump(i),
+        Act::QRemove(i) => app.queue_remove(i),
+        Act::QMove(i, up) => app.queue_move(i, up),
+        Act::QClear => {
+            let cur = app.current.clone();
+            app.s.queue = cur.into_iter().collect();
+            app.s.queue_pos = 0;
+            app.mark_dirty();
+        }
+        Act::Modal(m) => app.modal = Some(m),
+    }
+}
+
+fn keyboard(app: &mut App, ctx: &egui::Context, acts: &mut Vec<Act>) {
+    let typing = ctx.egui_wants_keyboard_input();
+    let (space, esc, next, prev, find, fwd, bwd) = ctx.input(|i| {
+        (
+            i.key_pressed(Key::Space),
+            i.key_pressed(Key::Escape),
+            i.modifiers.command && i.key_pressed(Key::ArrowRight),
+            i.modifiers.command && i.key_pressed(Key::ArrowLeft),
+            i.modifiers.command && i.key_pressed(Key::F),
+            !i.modifiers.command && i.key_pressed(Key::ArrowRight),
+            !i.modifiers.command && i.key_pressed(Key::ArrowLeft),
+        )
+    });
+    if esc {
+        if app.modal.is_some() {
+            app.modal = None;
+            ctx.request_repaint();
+        } else if !app.search.is_empty() {
+            app.search.clear();
+        } else {
+            app.go_back();
+        }
+    }
+    if typing || app.modal.is_some() {
+        return;
+    }
+    if space {
+        app.toggle();
+    }
+    if next {
+        app.next(false);
+    }
+    if prev {
+        app.prev();
+    }
+    if fwd {
+        let p = app.engine.position();
+        app.engine.seek((p + 5.0).min(app.duration()));
+    }
+    if bwd {
+        let p = app.engine.position();
+        app.engine.seek((p - 5.0).max(0.0));
+    }
+    if find {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("search")));
+    }
+    let _ = acts;
+}
+
+// ------------------------------------------------------------ sol menyu
+
+fn nav_item(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    extra: Option<String>,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, 0.0, SURFACE2);
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+            0.0,
+            ACCENT,
+        );
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(0x18, 0x18, 0x18));
+    }
+    let c = if selected { TEXT } else { TEXT2 };
+    icons::image(icon, 18.0, if selected { ACCENT } else { c }).paint_at(
+        ui,
+        Rect::from_center_size(
+            egui::pos2(rect.left() + 24.0, rect.center().y),
+            Vec2::splat(18.0),
+        ),
+    );
+    let font = if selected {
+        FontId::new(14.0, FontFamily::Name(crate::fonts::BOLD.into()))
+    } else {
+        FontId::proportional(14.0)
+    };
+    let clip = ui.painter_at(Rect::from_min_max(
+        rect.min,
+        egui::pos2(
+            rect.right() - if extra.is_some() { 36.0 } else { 4.0 },
+            rect.bottom(),
+        ),
+    ));
+    clip.text(
+        egui::pos2(rect.left() + 46.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        if selected {
+            TEXT
+        } else {
+            Color32::from_gray(200)
+        },
+    );
+    if let Some(e) = extra {
+        ui.painter().text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            e,
+            FontId::proportional(12.0),
+            TEXT2,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn nav(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, ACCENT);
+        icons::image(icons::NOTE, 18.0, ON_ACCENT)
+            .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(18.0)));
+        ui.add_space(4.0);
+        ui.label(bold("Lite Music", 19.0));
+    });
+    ui.add_space(18.0);
+
+    let v = app.view.clone();
+    let n = app.tracks.len();
+    let g = groups(app);
+    let items: [(Icon, &str, View, Option<String>); 5] = [
+        (
+            icons::NOTE,
+            t("Mahnılar", "Songs"),
+            View::Songs,
+            Some(n.to_string()),
+        ),
+        (
+            icons::ALBUM,
+            t("Albomlar", "Albums"),
+            View::Albums,
+            Some(g.albums.len().to_string()),
+        ),
+        (
+            icons::PERSON,
+            t("İfaçılar", "Artists"),
+            View::Artists,
+            Some(g.artists.len().to_string()),
+        ),
+        (
+            icons::FOLDER,
+            t("Qovluqlar", "Folders"),
+            View::Folders,
+            Some(g.folders.len().to_string()),
+        ),
+        (
+            icons::HEART,
+            t("Sevimlilər", "Favorites"),
+            View::Favorites,
+            Some(app.s.favorites.len().to_string()),
+        ),
+    ];
+    for (icon, label, view, extra) in items {
+        let sel = std::mem::discriminant(&v) == std::mem::discriminant(&view)
+            || matches!(
+                (&v, &view),
+                (View::Album(_), View::Albums)
+                    | (View::Artist(_), View::Artists)
+                    | (View::Folder(_), View::Folders)
+            );
+        if nav_item(ui, icon, label, sel, extra).clicked() {
+            acts.push(Act::Go(view));
+        }
+    }
+
+    ui.add_space(18.0);
+    ui.horizontal(|ui| {
+        section(ui, t("Pleylistlər", "Playlists"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon_btn(
+                ui,
+                icons::PLUS,
+                14.0,
+                TEXT2,
+                t("Yeni pleylist", "New playlist"),
+            )
+            .clicked()
+            {
+                acts.push(Act::NewPlaylist(vec![]));
+            }
+        });
+    });
+    let foot = 3.0 * 42.0 + 12.0;
+    let h = (ui.available_height() - foot).max(60.0);
+    egui::ScrollArea::vertical()
+        .max_height(h)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if app.s.playlists.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t("Hələ pleylist yoxdur", "No playlists yet"))
+                        .color(TEXT2)
+                        .size(12.5),
+                );
+            }
+            for (i, p) in app.s.playlists.iter().enumerate() {
+                let sel = v == View::Playlist(i);
+                let r = nav_item(
+                    ui,
+                    icons::PLAYLIST,
+                    &p.name,
+                    sel,
+                    Some(p.tracks.len().to_string()),
+                );
+                // Mahnını pleylistin üstünə sürüşdürüb buraxmaq
+                if r.clicked() {
+                    acts.push(Act::Go(View::Playlist(i)));
+                }
+                r.context_menu(|ui| {
+                    if ui.button(t("Adını dəyiş", "Rename")).clicked() {
+                        acts.push(Act::Modal(Modal::Rename {
+                            idx: i,
+                            name: p.name.clone(),
+                        }));
+                        ui.close();
+                    }
+                    if ui
+                        .button(RichText::new(t("Pleylisti sil", "Delete playlist")).color(DANGER))
+                        .clicked()
+                    {
+                        acts.push(Act::Modal(Modal::DeletePlaylist(i)));
+                        ui.close();
+                    }
+                });
+            }
+        });
+
+    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+        if nav_item(ui, icons::SETTINGS, t("Ayarlar", "Settings"), false, None).clicked() {
+            acts.push(Act::Modal(Modal::Settings));
+        }
+        if nav_item(
+            ui,
+            icons::ADD_FILE,
+            t("Musiqi əlavə et", "Add music"),
+            false,
+            None,
+        )
+        .clicked()
+        {
+            pick_files(app);
+        }
+        let busy = app.dl.busy();
+        if nav_item(
+            ui,
+            icons::DOWNLOAD,
+            t("YouTube-dan yüklə", "From YouTube"),
+            false,
+            busy.then(|| "•".to_string()),
+        )
+        .clicked()
+        {
+            acts.push(Act::Modal(Modal::YouTube));
+        }
+    });
+}
+
+fn pick_files(app: &mut App) {
+    if let Some(files) = rfd::FileDialog::new()
+        .set_title(t("Musiqi əlavə et", "Add music"))
+        .add_filter(t("Musiqi", "Music"), crate::library::EXTS)
+        .pick_files()
+    {
+        app.import(files);
+    }
+}
+
+// ------------------------------------------------------------ mərkəz
+
+fn header(ui: &mut Ui, app: &mut App, title: &str, sub: &str, back: bool, acts: &mut Vec<Act>) {
+    ui.horizontal(|ui| {
+        if back && icon_btn(ui, icons::BACK, 20.0, TEXT, t("Geri", "Back")).clicked() {
+            app.go_back();
+        }
+        ui.vertical(|ui| {
+            ui.add(egui::Label::new(bold(title, 26.0)).truncate());
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).color(TEXT2).size(13.0));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            search_box(ui, app)
+        });
+    });
+    let _ = acts;
+    ui.add_space(10.0);
+}
+
+fn search_box(ui: &mut Ui, app: &mut App) {
+    let w = 260.0f32.min(ui.available_width() * 0.6);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 36.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, SURFACE2);
+    icons::image(icons::SEARCH, 16.0, TEXT2).paint_at(
+        ui,
+        Rect::from_center_size(
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            Vec2::splat(16.0),
+        ),
+    );
+    let inner = Rect::from_min_max(
+        egui::pos2(rect.left() + 34.0, rect.top()),
+        egui::pos2(rect.right() - 30.0, rect.bottom()),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.add(
+        egui::TextEdit::singleline(&mut app.search)
+            .id(egui::Id::unique("search"))
+            .frame(Frame::NONE)
+            .margin(Margin::symmetric(0, 9))
+            .hint_text(t(
+                "Mahnı, ifaçı, albom axtar…",
+                "Search songs, artists, albums…",
+            ))
+            .desired_width(inner.width()),
+    );
+    if !app.search.is_empty() {
+        let r = Rect::from_center_size(
+            egui::pos2(rect.right() - 16.0, rect.center().y),
+            Vec2::splat(22.0),
+        );
+        let resp = ui.interact(r, ui.scope_id().with("clr"), Sense::click());
+        icons::image(
+            icons::CLOSE,
+            14.0,
+            if resp.hovered() { TEXT } else { TEXT2 },
+        )
+        .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(14.0)));
+        if resp.clicked() {
+            app.search.clear();
+        }
+    }
+}
+
+fn play_buttons(ui: &mut Ui, rels: &[String], acts: &mut Vec<Act>) {
+    ui.horizontal(|ui| {
+        if button(ui, t("Oynat", "Play"), true).clicked() {
+            acts.push(Act::Play(rels.to_vec(), 0));
+        }
+        if button(ui, t("Qarışıq oynat", "Shuffle play"), false).clicked() {
+            acts.push(Act::Shuffle(rels.to_vec()));
+        }
+    });
+    ui.add_space(8.0);
+}
+
+fn empty(ui: &mut Ui, text: &str) {
+    ui.add_space(60.0);
+    ui.vertical_centered(|ui| {
+        icons::image(icons::NOTE, 40.0, LINE).paint_at(
+            ui,
+            Rect::from_center_size(
+                ui.cursor().center_top() + egui::vec2(0.0, 20.0),
+                Vec2::splat(40.0),
+            ),
+        );
+        ui.add_space(52.0);
+        ui.label(RichText::new(text).color(TEXT2).size(15.0));
+    });
+}
+
+fn main_view(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
+    if app.tracks.is_empty() && !matches!(app.view, View::Playlist(_) | View::NowPlaying) {
+        return welcome(ui, app, acts);
+    }
+    let q = app.search.trim().to_lowercase();
+    let g = groups(app);
+    match app.view.clone() {
+        View::Songs => {
+            let idx: Vec<usize> = (0..app.tracks.len())
+                .filter(|&i| matches(&app.tracks[i], &q))
+                .collect();
+            let sub = format!("{} {}", idx.len(), t("mahnı", "songs"));
+            header(ui, app, t("Mahnılar", "Songs"), &sub, false, acts);
+            let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
+            play_buttons(ui, &rels, acts);
+            if idx.is_empty() {
+                return empty(ui, t("Heç nə tapılmadı", "Nothing found"));
+            }
+            track_list(ui, app, &idx, false, None, acts);
+        }
+        View::Favorites => {
+            let idx: Vec<usize> = app
+                .s
+                .favorites
+                .iter()
+                .filter_map(|r| app.by_rel.get(r).copied())
+                .filter(|&i| matches(&app.tracks[i], &q))
+                .collect();
+            let sub = format!("{} {}", idx.len(), t("mahnı", "songs"));
+            header(ui, app, t("Sevimlilər", "Favorites"), &sub, false, acts);
+            if idx.is_empty() {
+                return empty(
+                    ui,
+                    t(
+                        "Mahnının üstündə sağ klik → Sevimlilərə əlavə et",
+                        "Right-click a song → Add to favorites",
+                    ),
+                );
+            }
+            let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
+            play_buttons(ui, &rels, acts);
+            track_list(ui, app, &idx, false, None, acts);
+        }
+        View::Albums => {
+            let list: Vec<(&String, &crate::ui::Album)> = g
+                .albums
+                .iter()
+                .filter(|(_, a)| {
+                    q.is_empty()
+                        || a.name.to_lowercase().contains(&q)
+                        || a.artist.to_lowercase().contains(&q)
+                })
+                .collect();
+            let sub = format!("{} {}", list.len(), t("albom", "albums"));
+            header(ui, app, t("Albomlar", "Albums"), &sub, false, acts);
+            album_grid(ui, app, &list, acts);
+        }
+        View::Album(key) => {
+            let Some(a) = g.albums.get(&key) else {
+                return app.go_back();
+            };
+            let idx: Vec<usize> = a
+                .tracks
+                .iter()
+                .copied()
+                .filter(|&i| matches(&app.tracks[i], &q))
+                .collect();
+            detail_header(
+                ui,
+                app,
+                &idx,
+                if a.name.is_empty() {
+                    unknown_album()
+                } else {
+                    &a.name
+                },
+                if a.artist.is_empty() {
+                    unknown_artist()
+                } else {
+                    &a.artist
+                },
+                acts,
+            );
+            track_list(ui, app, &idx, true, None, acts);
+        }
+        View::Artists => {
+            let sub = format!("{} {}", g.artists.len(), t("ifaçı", "artists"));
+            header(ui, app, t("İfaçılar", "Artists"), &sub, false, acts);
+            let list: Vec<(&String, &(String, Vec<usize>))> = g
+                .artists
+                .iter()
+                .filter(|(k, _)| q.is_empty() || k.contains(&q))
+                .collect();
+            simple_list(ui, list.len(), |ui, k| {
+                let (key, (name, tr)) = list[k];
+                let albums = tr
+                    .iter()
+                    .map(|&i| app.tracks[i].album.to_lowercase())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                let sub = format!(
+                    "{} {} · {} {}",
+                    tr.len(),
+                    t("mahnı", "songs"),
+                    albums,
+                    t("albom", "albums")
+                );
+                if group_row(
+                    ui,
+                    icons::PERSON,
+                    if name.is_empty() {
+                        unknown_artist()
+                    } else {
+                        name
+                    },
+                    &sub,
+                )
+                .clicked()
+                {
+                    acts.push(Act::Go(View::Artist(key.clone())));
+                }
+            });
+        }
+        View::Artist(key) => {
+            let Some((name, tr)) = g.artists.get(&key) else {
+                return app.go_back();
+            };
+            let idx: Vec<usize> = tr
+                .iter()
+                .copied()
+                .filter(|&i| matches(&app.tracks[i], &q))
+                .collect();
+            let sub = format!("{} {}", idx.len(), t("mahnı", "songs"));
+            header(
+                ui,
+                app,
+                if name.is_empty() {
+                    unknown_artist()
+                } else {
+                    name
+                },
+                &sub,
+                true,
+                acts,
+            );
+            let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
+            play_buttons(ui, &rels, acts);
+            track_list(ui, app, &idx, false, None, acts);
+        }
+        View::Folders => {
+            let sub = format!("{} {}", g.folders.len(), t("qovluq", "folders"));
+            header(ui, app, t("Qovluqlar", "Folders"), &sub, false, acts);
+            let list: Vec<(&String, &Vec<usize>)> = g
+                .folders
+                .iter()
+                .filter(|(k, _)| q.is_empty() || k.to_lowercase().contains(&q))
+                .collect();
+            simple_list(ui, list.len(), |ui, k| {
+                let (dir, tr) = list[k];
+                let name = if dir.is_empty() {
+                    t("Əsas qovluq", "Main folder").to_string()
+                } else {
+                    dir.clone()
+                };
+                if group_row(
+                    ui,
+                    icons::FOLDER,
+                    &name,
+                    &format!("{} {}", tr.len(), t("mahnı", "songs")),
+                )
+                .clicked()
+                {
+                    acts.push(Act::Go(View::Folder(dir.clone())));
+                }
+            });
+        }
+        View::Folder(dir) => {
+            let Some(tr) = g.folders.get(&dir) else {
+                return app.go_back();
+            };
+            let idx: Vec<usize> = tr
+                .iter()
+                .copied()
+                .filter(|&i| matches(&app.tracks[i], &q))
+                .collect();
+            let title = if dir.is_empty() {
+                t("Əsas qovluq", "Main folder").to_string()
+            } else {
+                dir.rsplit('/').next().unwrap_or(&dir).to_string()
+            };
+            let sub = format!(
+                "{} · {} {}",
+                if dir.is_empty() {
+                    "/".into()
+                } else {
+                    dir.clone()
+                },
+                idx.len(),
+                t("mahnı", "songs")
+            );
+            header(ui, app, &title, &sub, true, acts);
+            let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
+            play_buttons(ui, &rels, acts);
+            track_list(ui, app, &idx, false, None, acts);
+        }
+        View::Playlist(p) => {
+            let Some(pl) = app.s.playlists.get(p).cloned() else {
+                app.view = View::Songs;
+                return;
+            };
+            // Pleylistdə silinmiş fayllar sadəcə görünmür (pleylistdən silinmir)
+            let idx: Vec<usize> = pl
+                .tracks
+                .iter()
+                .filter_map(|r| app.by_rel.get(r).copied())
+                .filter(|&i| matches(&app.tracks[i], &q))
+                .collect();
+            let secs: f64 = idx.iter().map(|&i| app.tracks[i].secs).sum();
+            let sub = format!("{} {} · {}", idx.len(), t("mahnı", "songs"), fmt_time(secs));
+            header(ui, app, &pl.name, &sub, false, acts);
+            ui.horizontal(|ui| {
+                let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
+                if button(ui, t("Oynat", "Play"), true).clicked() {
+                    acts.push(Act::Play(rels.clone(), 0));
+                }
+                if button(ui, t("Qarışıq oynat", "Shuffle play"), false).clicked() {
+                    acts.push(Act::Shuffle(rels));
+                }
+                if button(ui, t("Adını dəyiş", "Rename"), false).clicked() {
+                    acts.push(Act::Modal(Modal::Rename {
+                        idx: p,
+                        name: pl.name.clone(),
+                    }));
+                }
+                if button(ui, t("Sil", "Delete"), false).clicked() {
+                    acts.push(Act::Modal(Modal::DeletePlaylist(p)));
+                }
+            });
+            ui.add_space(8.0);
+            if idx.is_empty() {
+                return empty(
+                    ui,
+                    t(
+                        "Pleylist boşdur — mahnının üstündə sağ klik → Pleylistə əlavə et",
+                        "Playlist is empty — right-click a song → Add to playlist",
+                    ),
+                );
+            }
+            // pleylist mövqeləri axtarışsız göstərilir ki, Yuxarı/Aşağı düz işləsin
+            if q.is_empty() {
+                playlist_list(ui, app, p, &pl.tracks, acts);
+            } else {
+                track_list(ui, app, &idx, false, None, acts);
+            }
+        }
+        View::NowPlaying => now_playing(ui, app, acts),
+    }
+}
+
+fn playlist_list(ui: &mut Ui, app: &mut App, p: usize, rels_all: &[String], acts: &mut Vec<Act>) {
+    let items: Vec<(usize, usize)> = rels_all
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, r)| app.by_rel.get(r).map(|&i| (pos, i)))
+        .collect();
+    let rels: Vec<String> = items
+        .iter()
+        .map(|&(_, i)| app.tracks[i].rel.clone())
+        .collect();
+    let playing = app.engine.is_playing();
+    let current = app.current.clone();
+    let root = app.s.music_dir.clone();
+    egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+        ui,
+        ROW_H,
+        items.len(),
+        |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for k in range {
+                let (pos, i) = items[k];
+                let tr = &app.tracks[i];
+                let is_cur = current.as_deref() == Some(tr.rel.as_str());
+                let fav = app.s.favorites.contains(&tr.rel);
+                let resp = track_row(
+                    ui,
+                    &mut app.art,
+                    &root,
+                    &app.tracks[i],
+                    is_cur,
+                    playing,
+                    fav,
+                    Some(k + 1),
+                );
+                let more = resp.hovered()
+                    && ui.input(|inp| {
+                        inp.pointer
+                            .interact_pos()
+                            .map(|pp| pp.x > resp.rect.right() - 48.0)
+                            .unwrap_or(false)
+                    });
+                if resp.double_clicked() || (resp.clicked() && !more) {
+                    acts.push(Act::Play(rels.clone(), k));
+                }
+                let rel = rels[k].clone();
+                menu_popup(&resp, more && resp.clicked())
+                    .show(|ui| track_menu(ui, app, &[rel], Some((p, pos)), acts));
+            }
+        },
+    );
+}
+
+fn detail_header(
+    ui: &mut Ui,
+    app: &mut App,
+    idx: &[usize],
+    title: &str,
+    sub: &str,
+    acts: &mut Vec<Act>,
+) {
+    let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
+    let secs: f64 = idx.iter().map(|&i| app.tracks[i].secs).sum();
+    ui.horizontal(|ui| {
+        if icon_btn(ui, icons::BACK, 20.0, TEXT, t("Geri", "Back")).clicked() {
+            app.go_back();
+        }
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| search_box(ui, app));
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(168.0), Sense::hover());
+        let root = app.s.music_dir.clone();
+        let tex = idx
+            .first()
+            .and_then(|&i| app.art.thumb(&root, &app.tracks[i]));
+        cover(ui, r, tex.as_ref(), icons::ALBUM);
+        ui.add_space(14.0);
+        ui.vertical(|ui| {
+            ui.add_space(24.0);
+            section(ui, t("Albom", "Album"));
+            ui.add(egui::Label::new(bold(title, 28.0)).truncate());
+            ui.label(
+                RichText::new(format!(
+                    "{sub} · {} {} · {}",
+                    idx.len(),
+                    t("mahnı", "songs"),
+                    fmt_time(secs)
+                ))
+                .color(TEXT2),
+            );
+            ui.add_space(10.0);
+            play_buttons(ui, &rels, acts);
+        });
+    });
+    ui.add_space(10.0);
+}
+
+fn simple_list(ui: &mut Ui, n: usize, mut row: impl FnMut(&mut Ui, usize)) {
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show_rows(ui, ROW_H, n, |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for k in range {
+                row(ui, k);
+            }
+        });
+}
+
+fn group_row(ui: &mut Ui, icon: Icon, title: &str, sub: &str) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, SURFACE2);
+    }
+    let ir = Rect::from_min_size(
+        egui::pos2(rect.left() + 12.0, rect.center().y - 20.0),
+        Vec2::splat(40.0),
+    );
+    ui.painter().rect_filled(ir, 0.0, SURFACE3);
+    icons::image(icon, 18.0, TEXT2)
+        .paint_at(ui, Rect::from_center_size(ir.center(), Vec2::splat(18.0)));
+    let p = ui.painter_at(Rect::from_min_max(
+        egui::pos2(ir.right() + 14.0, rect.top()),
+        egui::pos2(rect.right() - 40.0, rect.bottom()),
+    ));
+    p.text(
+        egui::pos2(ir.right() + 14.0, rect.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.5),
+        TEXT,
+    );
+    p.text(
+        egui::pos2(ir.right() + 14.0, rect.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        sub,
+        FontId::proportional(12.5),
+        TEXT2,
+    );
+    ui.painter().text(
+        egui::pos2(rect.right() - 16.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        "›",
+        FontId::proportional(20.0),
+        TEXT2,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn album_grid(ui: &mut Ui, app: &mut App, list: &[(&String, &Album)], acts: &mut Vec<Act>) {
+    let tile = 168.0;
+    let gap = 18.0;
+    let cols = (((ui.available_width() + gap) / (tile + gap)).floor() as usize).max(1);
+    let rows = list.len().div_ceil(cols);
+    let row_h = tile + 56.0;
+    let root = app.s.music_dir.clone();
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show_rows(ui, row_h, rows, |ui, range| {
+            for r in range {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for c in 0..cols {
+                        let k = r * cols + c;
+                        let Some((key, a)) = list.get(k) else { break };
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(tile, row_h - 10.0), Sense::click());
+                        let cr = Rect::from_min_size(rect.min, Vec2::splat(tile));
+                        let tex = app.art.thumb(&root, &app.tracks[a.tracks[0]]);
+                        cover(ui, cr, tex.as_ref(), icons::ALBUM);
+                        if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(cr, 0.0, Color32::from_black_alpha(90));
+                            let pr = Rect::from_min_size(
+                                cr.right_bottom() - egui::vec2(52.0, 52.0),
+                                Vec2::splat(40.0),
+                            );
+                            ui.painter().rect_filled(pr, 0.0, ACCENT);
+                            icons::image(icons::PLAY, 20.0, ON_ACCENT).paint_at(
+                                ui,
+                                Rect::from_center_size(pr.center(), Vec2::splat(20.0)),
+                            );
+                        }
+                        let p = ui.painter_at(Rect::from_min_size(
+                            egui::pos2(rect.left(), cr.bottom()),
+                            egui::vec2(tile, 50.0),
+                        ));
+                        p.text(
+                            egui::pos2(rect.left(), cr.bottom() + 16.0),
+                            Align2::LEFT_CENTER,
+                            if a.name.is_empty() {
+                                unknown_album()
+                            } else {
+                                &a.name
+                            },
+                            FontId::proportional(14.0),
+                            TEXT,
+                        );
+                        p.text(
+                            egui::pos2(rect.left(), cr.bottom() + 35.0),
+                            Align2::LEFT_CENTER,
+                            if a.artist.is_empty() {
+                                unknown_artist()
+                            } else {
+                                &a.artist
+                            },
+                            FontId::proportional(12.5),
+                            TEXT2,
+                        );
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let rels: Vec<String> = a
+                            .tracks
+                            .iter()
+                            .map(|&i| app.tracks[i].rel.clone())
+                            .collect();
+                        let on_play = resp.hovered()
+                            && ui.input(|i| {
+                                i.pointer
+                                    .interact_pos()
+                                    .map(|p| {
+                                        p.x > cr.right() - 60.0
+                                            && p.y > cr.bottom() - 60.0
+                                            && p.y < cr.bottom()
+                                    })
+                                    .unwrap_or(false)
+                            });
+                        if resp.clicked() {
+                            if on_play {
+                                acts.push(Act::Play(rels.clone(), 0));
+                            } else {
+                                acts.push(Act::Go(View::Album((*key).clone())));
+                            }
+                        }
+                        resp.context_menu(|ui| track_menu(ui, app, &rels, None, acts));
+                    }
+                });
+            }
+        });
+}
+
+fn welcome(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
+    ui.add_space(70.0);
+    ui.vertical_centered(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, ACCENT);
+        icons::image(icons::NOTE, 40.0, ON_ACCENT)
+            .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(40.0)));
+        ui.add_space(18.0);
+        if app.scanning {
+            ui.label(bold(t("Yüklənir…", "Loading…"), 22.0));
+            return;
+        }
+        ui.label(bold(
+            t("Musiqi qovluğu boşdur", "Your music folder is empty"),
+            24.0,
+        ));
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(t(
+                "Mahnıları bu qovluğa at — burada avtomatik görünəcək:",
+                "Put songs into this folder — they show up here automatically:",
+            ))
+            .color(TEXT2),
+        );
+        ui.label(
+            RichText::new(app.s.music_dir.display().to_string())
+                .color(TEXT)
+                .monospace(),
+        );
+        ui.add_space(20.0);
+        ui.horizontal(|ui| {
+            let w = 3.0 * 190.0;
+            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+            if button(ui, t("Musiqi əlavə et", "Add music"), true).clicked() {
+                pick_files(app);
+            }
+            if button(ui, t("YouTube-dan yüklə", "From YouTube"), false).clicked() {
+                acts.push(Act::Modal(Modal::YouTube));
+            }
+            if button(ui, t("Qovluğu aç", "Open folder"), false).clicked() {
+                let d = app.s.music_dir.clone();
+                crate::app::reveal_path(&d.join("."));
+            }
+        });
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new(t(
+                "…və ya faylları bu pəncərəyə sürüşdürüb burax",
+                "…or drag & drop files onto this window",
+            ))
+            .color(TEXT2)
+            .size(12.5),
+        );
+    });
+}
+
+fn now_playing(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
+    ui.horizontal(|ui| {
+        if icon_btn(ui, icons::DOWN, 20.0, TEXT, t("Bağla", "Close")).clicked() {
+            app.go_back();
+        }
+        section(ui, t("İndi oxunur", "Now playing"));
+    });
+    let Some(rel) = app.current.clone() else {
+        return empty(ui, t("Oynatmaq üçün mahnı seç", "Pick a song to play"));
+    };
+    let Some(tr) = app.track(&rel).cloned() else {
+        return;
+    };
+    let side = (ui.available_height() - 150.0)
+        .min(ui.available_width() - 40.0)
+        .clamp(160.0, 460.0);
+    ui.add_space(10.0);
+    ui.vertical_centered(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+        let big = app
+            .art
+            .big
+            .as_ref()
+            .filter(|b| b.0 == rel)
+            .and_then(|b| b.1.clone());
+        cover(ui, r, big.as_ref(), icons::NOTE);
+        ui.add_space(18.0);
+        ui.add(egui::Label::new(bold(&tr.title, 26.0)).truncate());
+        ui.label(
+            RichText::new(if tr.artist.is_empty() {
+                unknown_artist()
+            } else {
+                &tr.artist
+            })
+            .color(TEXT2)
+            .size(16.0),
+        );
+        if !tr.album.is_empty() {
+            let r = ui.add(
+                egui::Label::new(RichText::new(&tr.album).color(TEXT2).size(13.0))
+                    .sense(Sense::click()),
+            );
+            if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                acts.push(Act::Go(View::Album(tr.album_key())));
+            }
+        }
+    });
+}
+
+// ------------------------------------------------------------ növbə
+
+fn queue_panel(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        section(
+            ui,
+            &format!("{} · {}", t("Növbə", "Queue"), app.s.queue.len()),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(6.0);
+            if icon_btn(ui, icons::CLOSE, 14.0, TEXT2, t("Bağla", "Close")).clicked() {
+                app.s.show_queue = false;
+                app.mark_dirty();
+            }
+            if app.s.queue.len() > 1
+                && icon_btn(
+                    ui,
+                    icons::TRASH,
+                    14.0,
+                    TEXT2,
+                    t("Növbəni təmizlə", "Clear queue"),
+                )
+                .clicked()
+            {
+                acts.push(Act::QClear);
+            }
+        });
+    });
+    ui.add_space(6.0);
+    if app.s.queue.is_empty() {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(t("Növbə boşdur", "Queue is empty")).color(TEXT2))
+        });
+        return;
+    }
+    let root = app.s.music_dir.clone();
+    let cur = app.s.queue_pos;
+    let n = app.s.queue.len();
+    let mut scroll_to = None;
+    if ui
+        .ctx()
+        .memory(|m| m.data.get_temp::<usize>(egui::Id::unique("q_last")))
+        != Some(cur)
+    {
+        ui.ctx()
+            .memory_mut(|m| m.data.insert_temp(egui::Id::unique("q_last"), cur));
+        scroll_to = Some(cur);
+    }
+    let mut sa = egui::ScrollArea::vertical().auto_shrink(false);
+    if let Some(c) = scroll_to {
+        sa = sa.vertical_scroll_offset((c as f32 - 2.0).max(0.0) * Q_ROW_H);
+    }
+    sa.show_rows(ui, Q_ROW_H, n, |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for k in range {
+            let rel = app.s.queue[k].clone();
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), Q_ROW_H), Sense::click());
+            let is_cur = k == cur;
+            if is_cur {
+                ui.painter().rect_filled(rect, 0.0, SURFACE2);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                    0.0,
+                    ACCENT,
+                );
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgb(0x18, 0x18, 0x18));
+            }
+            let cr = Rect::from_min_size(
+                egui::pos2(rect.left() + 14.0, rect.center().y - 17.0),
+                Vec2::splat(34.0),
+            );
+            let tr = app.track(&rel).cloned();
+            let tex = tr.as_ref().and_then(|t| app.art.thumb(&root, t));
+            cover(ui, cr, tex.as_ref(), icons::NOTE);
+            let dim = k < cur;
+            let (title, artist) = tr
+                .as_ref()
+                .map(|t| (t.title.clone(), t.artist.clone()))
+                .unwrap_or((rel.clone(), String::new()));
+            let right = if resp.hovered() {
+                rect.right() - 96.0
+            } else {
+                rect.right() - 10.0
+            };
+            let p = ui.painter_at(Rect::from_min_max(
+                egui::pos2(cr.right() + 10.0, rect.top()),
+                egui::pos2(right, rect.bottom()),
+            ));
+            p.text(
+                egui::pos2(cr.right() + 10.0, rect.center().y - 8.0),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(13.5),
+                if is_cur {
+                    ACCENT
+                } else if dim {
+                    TEXT2
+                } else {
+                    TEXT
+                },
+            );
+            p.text(
+                egui::pos2(cr.right() + 10.0, rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                if artist.is_empty() {
+                    unknown_artist().to_string()
+                } else {
+                    artist
+                },
+                FontId::proportional(12.0),
+                TEXT2,
+            );
+            let mut handled = false;
+            if resp.hovered() {
+                let btns: [(Icon, Act, bool); 3] = [
+                    (icons::UP, Act::QMove(k, true), k > 0),
+                    (icons::DOWN, Act::QMove(k, false), k + 1 < n),
+                    (icons::CLOSE, Act::QRemove(k), true),
+                ];
+                let mut x = rect.right() - 80.0;
+                for (ic, act, en) in btns {
+                    let br = Rect::from_center_size(
+                        egui::pos2(x + 12.0, rect.center().y),
+                        Vec2::splat(26.0),
+                    );
+                    if en {
+                        let r = ui.interact(
+                            br,
+                            ui.scope_id().with(("qb", k, x as i32)),
+                            Sense::click(),
+                        );
+                        if r.hovered() {
+                            ui.painter().rect_filled(br, 0.0, SURFACE3);
+                        }
+                        icons::image(ic, 14.0, if r.hovered() { TEXT } else { TEXT2 })
+                            .paint_at(ui, Rect::from_center_size(br.center(), Vec2::splat(14.0)));
+                        if r.clicked() {
+                            acts.push(act);
+                            handled = true;
+                        }
+                    }
+                    x += 26.0;
+                }
+            }
+            if resp.clicked() && !handled {
+                let over_btns = ui.input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .map(|p| p.x > rect.right() - 82.0)
+                        .unwrap_or(false)
+                });
+                if !over_btns {
+                    acts.push(Act::Jump(k));
+                }
+            }
+            resp.context_menu(|ui| {
+                if ui
+                    .button(t("Növbədən çıxar", "Remove from queue"))
+                    .clicked()
+                {
+                    acts.push(Act::QRemove(k));
+                    ui.close();
+                }
+                if k > 0 && ui.button(t("Yuxarı", "Move up")).clicked() {
+                    acts.push(Act::QMove(k, true));
+                    ui.close();
+                }
+                if k + 1 < n && ui.button(t("Aşağı", "Move down")).clicked() {
+                    acts.push(Act::QMove(k, false));
+                    ui.close();
+                }
+            });
+        }
+    });
+}
+
+// ------------------------------------------------------------ aşağıdakı pleyer
+
+fn player_bar(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
+    let full = ui.available_rect_before_wrap();
+    let left_w = (full.width() * 0.28).clamp(220.0, 340.0);
+    let right_w = (full.width() * 0.26).clamp(230.0, 320.0);
+    let mid = Rect::from_min_max(
+        egui::pos2(full.left() + left_w, full.top()),
+        egui::pos2(full.right() - right_w, full.bottom()),
+    );
+
+    // --- sol: şəkil + ad
+    let cur = app.current.clone().and_then(|r| app.track(&r).cloned());
+    let cr = Rect::from_min_size(
+        egui::pos2(full.left(), full.center().y - 30.0),
+        Vec2::splat(60.0),
+    );
+    let root = app.s.music_dir.clone();
+    let tex = cur.as_ref().and_then(|t| app.art.thumb(&root, t));
+    cover(ui, cr, tex.as_ref(), icons::NOTE);
+    let cover_resp = ui
+        .interact(cr, ui.scope_id().with("np"), Sense::click())
+        .on_hover_text(t("İndi oxunur", "Now playing"));
+    if cover_resp.clicked() && cur.is_some() {
+        if app.view == View::NowPlaying {
+            app.go_back();
+        } else {
+            acts.push(Act::Go(View::NowPlaying));
+        }
+    }
+    let tx = cr.right() + 14.0;
+    let tw = left_w - 60.0 - 14.0 - 44.0;
+    let p = ui.painter_at(Rect::from_min_size(
+        egui::pos2(tx, full.top()),
+        egui::vec2(tw, full.height()),
+    ));
+    match &cur {
+        Some(tr) => {
+            p.text(
+                egui::pos2(tx, full.center().y - 10.0),
+                Align2::LEFT_CENTER,
+                &tr.title,
+                FontId::new(15.0, FontFamily::Name(crate::fonts::BOLD.into())),
+                TEXT,
+            );
+            p.text(
+                egui::pos2(tx, full.center().y + 11.0),
+                Align2::LEFT_CENTER,
+                if tr.artist.is_empty() {
+                    unknown_artist()
+                } else {
+                    &tr.artist
+                },
+                FontId::proportional(13.0),
+                TEXT2,
+            );
+            let hr = Rect::from_center_size(
+                egui::pos2(tx + tw + 22.0, full.center().y),
+                Vec2::splat(32.0),
+            );
+            let fav = app.is_fav(&tr.rel);
+            let r = ui
+                .interact(hr, ui.scope_id().with("fav"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            icons::image(
+                if fav { icons::HEART } else { icons::HEART_LINE },
+                18.0,
+                if fav {
+                    ACCENT
+                } else if r.hovered() {
+                    TEXT
+                } else {
+                    TEXT2
+                },
+            )
+            .paint_at(ui, Rect::from_center_size(hr.center(), Vec2::splat(18.0)));
+            if r.clicked() {
+                acts.push(Act::Fav(tr.rel.clone()));
+            }
+        }
+        None => {
+            p.text(
+                egui::pos2(tx, full.center().y),
+                Align2::LEFT_CENTER,
+                t("Oynatmaq üçün mahnı seç", "Pick a song to play"),
+                FontId::proportional(14.0),
+                TEXT2,
+            );
+        }
+    }
+
+    // --- orta: idarə düymələri + irəliləmə
+    let mut mid_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(mid)
+            .layout(Layout::top_down(Align::Center)),
+    );
+    let ui2 = &mut mid_ui;
+    ui2.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+    ui2.horizontal(|ui| {
+        let w = 5.0 * 40.0 + 4.0 * 6.0 + 12.0;
+        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+        let sh = app.s.shuffle;
+        if icon_btn(
+            ui,
+            icons::SHUFFLE,
+            18.0,
+            if sh { ACCENT } else { TEXT2 },
+            t("Qarışıq", "Shuffle"),
+        )
+        .clicked()
+        {
+            app.toggle_shuffle();
+        }
+        if icon_btn(ui, icons::PREV, 20.0, TEXT, t("Əvvəlki", "Previous")).clicked() {
+            app.prev();
+        }
+        // böyük sarı oynat düyməsi
+        let (r, resp) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::click());
+        ui.painter().rect_filled(
+            r,
+            0.0,
+            if resp.is_pointer_button_down_on() {
+                ACCENT_DOWN
+            } else {
+                ACCENT
+            },
+        );
+        let playing = app.engine.is_playing();
+        icons::image(
+            if playing { icons::PAUSE } else { icons::PLAY },
+            20.0,
+            ON_ACCENT,
+        )
+        .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(20.0)));
+        if resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if playing {
+                t("Pauza", "Pause")
+            } else {
+                t("Oynat", "Play")
+            })
+            .clicked()
+        {
+            app.toggle();
+        }
+        if icon_btn(ui, icons::NEXT, 20.0, TEXT, t("Növbəti", "Next")).clicked() {
+            app.next(false);
+        }
+        let (ic, col, tip) = match app.s.repeat {
+            Repeat::Off => (icons::REPEAT, TEXT2, t("Təkrar söndürülüb", "Repeat off")),
+            Repeat::All => (icons::REPEAT, ACCENT, t("Hamısını təkrarla", "Repeat all")),
+            Repeat::One => (
+                icons::REPEAT_ONE,
+                ACCENT,
+                t("Bir mahnını təkrarla", "Repeat one"),
+            ),
+        };
+        if icon_btn(ui, ic, 18.0, col, tip).clicked() {
+            app.cycle_repeat();
+        }
+    });
+    let dur = app.duration();
+    let pos = app.engine.position().min(dur.max(0.0));
+    ui2.horizontal(|ui| {
+        let bw = (ui.available_width() - 110.0).max(80.0);
+        ui.add_space(((ui.available_width() - bw - 100.0) / 2.0).max(0.0));
+        ui.add_sized(
+            [44.0, 18.0],
+            egui::Label::new(RichText::new(fmt_time(pos)).size(12.0).color(TEXT2)),
+        );
+        let frac = if dur > 0.0 { (pos / dur) as f32 } else { 0.0 };
+        if let Some(v) = bar(ui, "seek", frac, bw, false) {
+            if dur > 0.0 {
+                app.engine.seek(v as f64 * dur);
+            }
+        }
+        ui.add_sized(
+            [44.0, 18.0],
+            egui::Label::new(RichText::new(fmt_time(dur)).size(12.0).color(TEXT2)),
+        );
+    });
+
+    // --- sağ: taymer, EQ, növbə, səs
+    let right = Rect::from_min_max(egui::pos2(full.right() - right_w, full.top()), full.max);
+    let mut rui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    let ui3 = &mut rui;
+    ui3.spacing_mut().item_spacing.x = 2.0;
+    let vol = if app.s.muted { 0.0 } else { app.s.volume };
+    if let Some(v) = bar(ui3, "vol", vol, 90.0, true) {
+        app.set_volume(v);
+    }
+    if icon_btn(
+        ui3,
+        if vol <= 0.001 {
+            icons::MUTE
+        } else {
+            icons::VOLUME
+        },
+        18.0,
+        TEXT2,
+        t("Səs", "Volume"),
+    )
+    .clicked()
+    {
+        app.toggle_mute();
+    }
+    ui3.add_space(6.0);
+    if icon_btn(
+        ui3,
+        icons::QUEUE,
+        18.0,
+        if app.s.show_queue { ACCENT } else { TEXT2 },
+        t("Növbə", "Queue"),
+    )
+    .clicked()
+    {
+        app.s.show_queue = !app.s.show_queue;
+        app.mark_dirty();
+    }
+    if icon_btn(
+        ui3,
+        icons::EQ,
+        18.0,
+        if app.s.eq_on { ACCENT } else { TEXT2 },
+        t("Ekvalayzer", "Equalizer"),
+    )
+    .clicked()
+    {
+        acts.push(Act::Modal(Modal::Eq));
+    }
+    let timer_txt = match app.sleep {
+        Some(Sleep::At(at)) => {
+            let left = at.saturating_duration_since(Instant::now()).as_secs();
+            format!("{}:{:02}", left / 60, left % 60)
+        }
+        Some(Sleep::EndOfSong) => "♪".into(),
+        None => String::new(),
+    };
+    if !timer_txt.is_empty() {
+        ui3.label(RichText::new(timer_txt).size(12.0).color(ACCENT));
+    }
+    if icon_btn(
+        ui3,
+        icons::TIMER,
+        18.0,
+        if app.sleep.is_some() { ACCENT } else { TEXT2 },
+        t("Yuxu taymeri", "Sleep timer"),
+    )
+    .clicked()
+    {
+        acts.push(Act::Modal(Modal::Timer));
+    }
+}
+
+// ------------------------------------------------------------ pəncərələr
+
+fn modal_frame() -> Frame {
+    Frame::new()
+        .fill(SURFACE2)
+        .inner_margin(Margin::same(22))
+        .stroke(Stroke::new(1.0, LINE))
+}
+
+fn modals(ctx: &egui::Context, app: &mut App, acts: &mut Vec<Act>) {
+    let Some(m) = app.modal.clone() else { return };
+    let mut close = false;
+    let resp = egui::Modal::new(egui::Id::unique("modal"))
+        .frame(modal_frame())
+        .backdrop_color(SCRIM)
+        .show(ctx, |ui| match m {
+            Modal::Eq => close = eq_modal(ui, app),
+            Modal::Timer => close = timer_modal(ui, app),
+            Modal::YouTube => close = yt_modal(ui, app),
+            Modal::Settings => close = settings_modal(ui, app),
+            Modal::NewPlaylist { mut name, add } => {
+                ui.set_width(380.0);
+                ui.label(bold(t("Yeni pleylist", "New playlist"), 20.0));
+                ui.add_space(12.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut name)
+                        .hint_text(t("Pleylistin adı", "Playlist name"))
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 9)),
+                );
+                r.request_focus();
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(16.0);
+                let mut save = enter;
+                ui.horizontal(|ui| {
+                    if button(ui, t("Saxla", "Save"), true).clicked() {
+                        save = true;
+                    }
+                    if button(ui, t("Ləğv et", "Cancel"), false).clicked() {
+                        close = true;
+                    }
+                });
+                if save {
+                    if app.create_playlist(&name, add.clone()) {
+                        close = true;
+                        if !add.is_empty() {
+                            app.notify(format!("{} → {}", t("Əlavə olundu", "Added"), name.trim()));
+                        } else {
+                            acts.push(Act::Go(View::Playlist(app.s.playlists.len() - 1)));
+                        }
+                    }
+                } else if !close {
+                    app.modal = Some(Modal::NewPlaylist { name, add });
+                }
+            }
+            Modal::Rename { idx, mut name } => {
+                ui.set_width(380.0);
+                ui.label(bold(t("Adını dəyiş", "Rename"), 20.0));
+                ui.add_space(12.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut name)
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 9)),
+                );
+                r.request_focus();
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(16.0);
+                let mut save = enter;
+                ui.horizontal(|ui| {
+                    if button(ui, t("Saxla", "Save"), true).clicked() {
+                        save = true;
+                    }
+                    if button(ui, t("Ləğv et", "Cancel"), false).clicked() {
+                        close = true;
+                    }
+                });
+                if save {
+                    let n = name.trim().to_string();
+                    let dup = app
+                        .s
+                        .playlists
+                        .iter()
+                        .enumerate()
+                        .any(|(i, p)| i != idx && p.name.eq_ignore_ascii_case(&n));
+                    if n.is_empty() {
+                        app.notify(t("Ad dəyişmədi", "Name not changed").into());
+                    } else if dup {
+                        app.notify(
+                            t("Bu adla pleylist var", "A playlist with this name exists").into(),
+                        );
+                    } else if let Some(p) = app.s.playlists.get_mut(idx) {
+                        p.name = n;
+                        app.mark_dirty();
+                        close = true;
+                    }
+                } else if !close {
+                    app.modal = Some(Modal::Rename { idx, name });
+                }
+            }
+            Modal::DeletePlaylist(i) => {
+                ui.set_width(380.0);
+                let name = app
+                    .s
+                    .playlists
+                    .get(i)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                ui.label(bold(
+                    format!("“{name}” {}", t("silinsin?", "— delete?")),
+                    20.0,
+                ));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(t(
+                        "Mahnılar silinmir, yalnız pleylist.",
+                        "Songs aren't deleted, only the playlist.",
+                    ))
+                    .color(TEXT2),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(110.0, 40.0), Sense::click());
+                    ui.painter().rect_filled(r, 0.0, DANGER);
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        t("SİL", "DELETE"),
+                        FontId::new(13.0, FontFamily::Name(crate::fonts::BOLD.into())),
+                        TEXT,
+                    );
+                    if resp.clicked() {
+                        if i < app.s.playlists.len() {
+                            app.s.playlists.remove(i);
+                            app.mark_dirty();
+                        }
+                        if matches!(app.view, View::Playlist(_)) {
+                            app.view = View::Songs;
+                        }
+                        app.back.retain(|v| !matches!(v, View::Playlist(_)));
+                        close = true;
+                    }
+                    if button(ui, t("Ləğv et", "Cancel"), false).clicked() {
+                        close = true;
+                    }
+                });
+            }
+        });
+    if close || resp.should_close() {
+        app.modal = None;
+        // Bağlanmış modalın bloklayan qatı növbəti klikdə qalmasın
+        ctx.request_repaint();
+    }
+}
+
+fn modal_title(ui: &mut Ui, text: &str) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(bold(text, 20.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon_btn(ui, icons::CLOSE, 16.0, TEXT2, t("Bağla", "Close")).clicked() {
+                close = true;
+            }
+        });
+    });
+    ui.add_space(10.0);
+    close
+}
+
+fn chip(ui: &mut Ui, text: &str, on: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        FontId::proportional(13.0),
+        if on { ON_ACCENT } else { TEXT },
+    );
+    let (r, resp) =
+        ui.allocate_exact_size(egui::vec2(galley.size().x + 24.0, 32.0), Sense::click());
+    ui.painter().rect_filled(
+        r,
+        0.0,
+        if on {
+            ACCENT
+        } else if resp.hovered() {
+            LINE
+        } else {
+            SURFACE3
+        },
+    );
+    ui.painter()
+        .galley(r.center() - galley.size() / 2.0, galley, TEXT);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn eq_modal(ui: &mut Ui, app: &mut App) -> bool {
+    ui.set_width(560.0);
+    let close = modal_title(ui, t("Ekvalayzer", "Equalizer"));
+    ui.horizontal(|ui| {
+        let on = app.s.eq_on;
+        if chip(
+            ui,
+            if on {
+                t("Açıq", "On")
+            } else {
+                t("Söndürülüb", "Off")
+            },
+            on,
+        )
+        .clicked()
+        {
+            app.s.eq_on = !on;
+            app.apply_eq();
+        }
+    });
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        for (id, az, en, gains) in crate::eq::PRESETS {
+            if chip(ui, t(az, en), app.s.eq_preset == *id && app.s.eq_on).clicked() {
+                app.s.eq_gains = *gains;
+                app.s.eq_preset = id.to_string();
+                app.s.eq_on = true;
+                app.apply_eq();
+            }
+        }
+    });
+    ui.add_space(16.0);
+    ui.add_enabled_ui(app.s.eq_on, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let col_w = ui.available_width() / crate::eq::BANDS as f32;
+            for (i, f) in crate::eq::FREQS.iter().enumerate() {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(col_w, 220.0),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        let g = app.s.eq_gains[i];
+                        ui.label(
+                            RichText::new(format!("{}{:.0}", if g > 0.0 { "+" } else { "" }, g))
+                                .size(12.0)
+                                .color(if g.abs() > 0.05 { ACCENT } else { TEXT2 }),
+                        );
+                        if let Some(v) =
+                            vbar(ui, i, (g + crate::eq::MAX_DB) / (2.0 * crate::eq::MAX_DB))
+                        {
+                            let ng = ((v * 2.0 - 1.0) * crate::eq::MAX_DB * 2.0).round() / 2.0;
+                            app.s.eq_gains[i] = ng;
+                            app.s.eq_preset = "custom".into();
+                            app.apply_eq();
+                        }
+                        let label = if *f >= 1000.0 {
+                            format!("{}k", f / 1000.0)
+                        } else {
+                            format!("{f}")
+                        };
+                        ui.label(RichText::new(label).size(11.5).color(TEXT2));
+                    },
+                );
+            }
+        });
+    });
+    close
+}
+
+fn vbar(ui: &mut Ui, i: usize, value: f32) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 170.0), Sense::click_and_drag());
+    let track = Rect::from_center_size(rect.center(), egui::vec2(4.0, rect.height() - 10.0));
+    ui.painter().rect_filled(track, 0.0, LINE);
+    let mid = track.center().y;
+    let y = track.bottom() - track.height() * value.clamp(0.0, 1.0);
+    let fill = Rect::from_min_max(
+        egui::pos2(track.left(), y.min(mid)),
+        egui::pos2(track.right(), y.max(mid)),
+    );
+    ui.painter().rect_filled(fill, 0.0, ACCENT);
+    ui.painter().rect_filled(
+        Rect::from_center_size(egui::pos2(track.center().x, mid), egui::vec2(12.0, 1.0)),
+        0.0,
+        TEXT2,
+    );
+    let hot = resp.hovered() || resp.dragged();
+    ui.painter().rect_filled(
+        Rect::from_center_size(egui::pos2(track.center().x, y), egui::vec2(18.0, 8.0)),
+        0.0,
+        if hot { ACCENT } else { TEXT },
+    );
+    let _ = i;
+    if resp.dragged() || resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            return Some(((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
+        }
+    }
+    if resp.double_clicked() {
+        return Some(0.5);
+    }
+    None
+}
+
+fn timer_modal(ui: &mut Ui, app: &mut App) -> bool {
+    ui.set_width(380.0);
+    let mut close = modal_title(ui, t("Yuxu taymeri", "Sleep timer"));
+    match app.sleep {
+        Some(Sleep::At(at)) => {
+            let left = at.saturating_duration_since(Instant::now()).as_secs();
+            ui.label(
+                RichText::new(format!(
+                    "{} {}:{:02}",
+                    t("Qalıb:", "Remaining:"),
+                    left / 60,
+                    left % 60
+                ))
+                .color(ACCENT),
+            );
+        }
+        Some(Sleep::EndOfSong) => {
+            ui.label(
+                RichText::new(t("Bu mahnı bitəndə dayanacaq", "Stops when this song ends"))
+                    .color(ACCENT),
+            );
+        }
+        None => {}
+    }
+    ui.add_space(8.0);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for m in [10u64, 15, 30, 45, 60, 90, 120] {
+        let label = format!("{m} {}", t("dəqiqə", "minutes"));
+        if option_row(ui, &label) {
+            app.sleep = Some(Sleep::At(Instant::now() + Duration::from_secs(m * 60)));
+            app.notify(t("Taymer quruldu", "Timer set").into());
+            close = true;
+        }
+    }
+    if option_row(ui, t("Bu mahnı bitəndə", "When this song ends")) {
+        app.sleep = Some(Sleep::EndOfSong);
+        app.notify(t("Taymer quruldu", "Timer set").into());
+        close = true;
+    }
+    if app.sleep.is_some() && option_row(ui, t("Taymeri söndür", "Turn timer off")) {
+        app.sleep = None;
+        close = true;
+    }
+    close
+}
+
+fn option_row(ui: &mut Ui, text: &str) -> bool {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
+    ui.painter()
+        .rect_filled(r, 0.0, if resp.hovered() { SURFACE3 } else { SURFACE2 });
+    ui.painter().text(
+        egui::pos2(r.left() + 12.0, r.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(14.0),
+        TEXT,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn yt_modal(ui: &mut Ui, app: &mut App) -> bool {
+    ui.set_width(600.0);
+    let close = modal_title(ui, t("YouTube-dan yüklə", "Download from YouTube"));
+    ui.label(RichText::new(t("Linki yapışdır (Ctrl+V). Musiqi orijinal keyfiyyətdə M4A kimi musiqi qovluğuna yüklənəcək.", "Paste a link (Ctrl+V). The audio is saved in original quality as M4A to your music folder.")).color(TEXT2).size(13.0));
+    ui.add_space(10.0);
+    let mut go = false;
+    ui.horizontal(|ui| {
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut app.yt_url)
+                .hint_text("https://www.youtube.com/watch?v=…")
+                .desired_width(ui.available_width() - 120.0)
+                .margin(Margin::symmetric(10, 10)),
+        );
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            go = true;
+        }
+        if button(ui, t("Yüklə", "Download"), true).clicked() {
+            go = true;
+        }
+    });
+    ui.add_space(6.0);
+    ui.checkbox(
+        &mut app.yt_playlist,
+        t(
+            "Link pleylistdirsə, bütün pleylisti yüklə",
+            "If the link is a playlist, download all of it",
+        ),
+    );
+    if go {
+        let urls: Vec<String> = app
+            .yt_url
+            .split_whitespace()
+            .filter(|u| crate::youtube::looks_like_url(u))
+            .map(String::from)
+            .collect();
+        if urls.is_empty() {
+            app.notify(t("Bu YouTube linki deyil", "That's not a YouTube link").into());
+        } else {
+            let dir = app.s.music_dir.clone();
+            for u in urls {
+                app.dl.add(&u, app.yt_playlist, &dir);
+            }
+            app.yt_url.clear();
+        }
+    }
+    ui.add_space(14.0);
+    let jobs = app.dl.jobs.lock().unwrap().clone();
+    if !jobs.is_empty() {
+        ui.horizontal(|ui| {
+            section(ui, t("Yükləmələr", "Downloads"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if jobs
+                    .iter()
+                    .any(|j| matches!(j.status, Status::Done(_) | Status::Failed(_)))
+                    && ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(t("Təmizlə", "Clear")).color(TEXT2).size(12.5),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    app.dl.clear_finished();
+                }
+            });
+        });
+        egui::ScrollArea::vertical()
+            .max_height(300.0)
+            .show(ui, |ui| {
+                for j in &jobs {
+                    Frame::new()
+                        .fill(SURFACE3)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(&j.title).size(13.5)).truncate());
+                            let (txt, col, frac) = match &j.status {
+                                Status::Waiting => {
+                                    (t("Növbədə…", "Waiting…").to_string(), TEXT2, None)
+                                }
+                                Status::Tools(m) => (
+                                    format!(
+                                        "{} {m}",
+                                        t(
+                                            "Lazımi alətlər yüklənir (bir dəfəlik):",
+                                            "Getting required tools (one time):"
+                                        )
+                                    ),
+                                    TEXT2,
+                                    None,
+                                ),
+                                Status::Downloading(p) => {
+                                    (format!("{:.0}%", p * 100.0), TEXT2, Some(*p))
+                                }
+                                Status::Tagging => (
+                                    t("Ad və şəkil yazılır…", "Writing title & cover…").to_string(),
+                                    TEXT2,
+                                    Some(1.0),
+                                ),
+                                Status::Done(n) => {
+                                    (format!("✓ {} ({n})", t("Hazırdır", "Done")), ACCENT, None)
+                                }
+                                Status::Failed(e) => (format!("✗ {e}"), DANGER, None),
+                            };
+                            if let Some(f) = frac {
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 4.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(r, 0.0, LINE);
+                                let mut fr = r;
+                                fr.set_right(r.left() + r.width() * f.clamp(0.0, 1.0));
+                                ui.painter().rect_filled(fr, 0.0, ACCENT);
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(txt).size(12.0).color(col)).wrap(),
+                            );
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(t(
+            "Yalnız yükləmək hüququn olan məzmunu yüklə.",
+            "Only download content you have the right to download.",
+        ))
+        .size(11.5)
+        .color(TEXT2),
+    );
+    close
+}
+
+fn settings_modal(ui: &mut Ui, app: &mut App) -> bool {
+    ui.set_width(520.0);
+    let close = modal_title(ui, t("Ayarlar", "Settings"));
+    section(ui, t("Musiqi qovluğu", "Music folder"));
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(SURFACE3)
+        .inner_margin(Margin::symmetric(10, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(app.s.music_dir.display().to_string())
+                        .monospace()
+                        .size(12.5),
+                )
+                .truncate(),
+            );
+        });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if button(ui, t("Dəyiş", "Change"), false).clicked() {
+            if let Some(d) = rfd::FileDialog::new()
+                .set_directory(&app.s.music_dir)
+                .pick_folder()
+            {
+                app.set_music_dir(d);
+            }
+        }
+        if button(ui, t("Qovluğu aç", "Open folder"), false).clicked() {
+            let d = app.s.music_dir.clone();
+            crate::app::reveal_path(&d.join("."));
+        }
+        if button(ui, t("Yenilə", "Rescan"), false).clicked() {
+            app.rescan();
+        }
+    });
+    ui.add_space(18.0);
+    section(ui, t("Dil", "Language"));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if chip(ui, "Azərbaycanca", app.s.lang == Lang::Az).clicked() {
+            app.s.lang = Lang::Az;
+            crate::i18n::set(Lang::Az);
+            app.groups = None;
+            app.mark_dirty();
+        }
+        if chip(ui, "English", app.s.lang == Lang::En).clicked() {
+            app.s.lang = Lang::En;
+            crate::i18n::set(Lang::En);
+            app.groups = None;
+            app.mark_dirty();
+        }
+    });
+    ui.add_space(18.0);
+    section(ui, t("Qısayollar", "Shortcuts"));
+    ui.add_space(4.0);
+    for (k, v) in [
+        ("Space", t("Oynat / Pauza", "Play / Pause")),
+        ("Ctrl + → / ←", t("Növbəti / Əvvəlki", "Next / Previous")),
+        (
+            "→ / ←",
+            t("5 saniyə irəli / geri", "Seek 5 s forward / back"),
+        ),
+        ("Ctrl + F", t("Axtarış", "Search")),
+        ("Esc", t("Geri / Bağla", "Back / Close")),
+    ] {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [120.0, 18.0],
+                egui::Label::new(RichText::new(k).monospace().size(12.5)),
+            );
+            ui.label(RichText::new(v).color(TEXT2).size(13.0));
+        });
+    }
+    ui.add_space(14.0);
+    ui.label(
+        RichText::new(format!(
+            "Lite Music {} · CoreStudio",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .color(TEXT2)
+        .size(12.0),
+    );
+    close
+}
+
+fn drop_zone(ctx: &egui::Context, app: &mut App) {
+    let (hovering, dropped) =
+        ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+    if hovering {
+        let screen = ctx.content_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("drop"),
+        ));
+        p.rect_filled(screen, 0.0, Color32::from_black_alpha(200));
+        p.rect_stroke(
+            screen.shrink(18.0),
+            0.0,
+            Stroke::new(2.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            t(
+                "Burax — musiqi qovluğuna əlavə olunacaq",
+                "Drop — files will be added to your music folder",
+            ),
+            FontId::new(20.0, FontFamily::Name(crate::fonts::BOLD.into())),
+            ACCENT,
+        );
+    }
+    let files: Vec<std::path::PathBuf> = dropped
+        .iter()
+        .map(|f| f.path().to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if !files.is_empty() {
+        app.import(files);
+    }
+}
+
+fn toast(ctx: &egui::Context, app: &mut App) {
+    let Some((msg, at)) = app.toast.clone() else {
+        return;
+    };
+    if at.elapsed() > Duration::from_millis(2600) {
+        app.toast = None;
+        return;
+    }
+    ctx.request_repaint_after(Duration::from_millis(300));
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("toast"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(egui::pos2(screen.center().x, screen.bottom() - 110.0))
+        .pivot(Align2::CENTER_BOTTOM)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(TEXT)
+                .inner_margin(Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(msg).color(Color32::BLACK).size(13.5));
+                });
+        });
+}

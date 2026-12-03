@@ -1,0 +1,576 @@
+//! YouTube linkindən musiqi yükləmə (yt-dlp + Deno). İlk istifadədə hər ikisi proqramın
+//! öz qovluğuna avtomatik yüklənir. Səs YouTube-un orijinal M4A (AAC) formatında, yenidən
+//! kodlanmadan saxlanılır; sonra ad, ifaçı və albom şəkli faylın içinə yazılır.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Waiting,
+    Tools(String),
+    Downloading(f32),
+    Tagging,
+    Done(usize),
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: u64,
+    pub url: String,
+    pub playlist: bool,
+    pub title: String,
+    pub status: Status,
+}
+
+pub struct Downloader {
+    pub jobs: Arc<Mutex<Vec<Job>>>,
+    tx: Sender<(u64, PathBuf)>,
+    next: u64,
+    /// Hər bitən fayldan sonra kitabxananı yeniləmək üçün siqnal.
+    pub finished: Receiver<()>,
+}
+
+impl Downloader {
+    pub fn new(repaint: impl Fn() + Send + 'static) -> Downloader {
+        let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let (tx, rx) = channel::<(u64, PathBuf)>();
+        let (done_tx, done_rx) = channel();
+        let j = jobs.clone();
+        std::thread::spawn(move || {
+            // Bir işçi axın: yükləmələr ardıcıl gedir, şəbəkə və disk boğulmur
+            while let Ok((id, dir)) = rx.recv() {
+                worker(&j, id, &dir, &repaint, &done_tx);
+                repaint();
+            }
+        });
+        Downloader {
+            jobs,
+            tx,
+            next: 1,
+            finished: done_rx,
+        }
+    }
+
+    pub fn add(&mut self, url: &str, playlist: bool, music_dir: &Path) {
+        let id = self.next;
+        self.next += 1;
+        self.jobs.lock().unwrap().insert(
+            0,
+            Job {
+                id,
+                url: url.trim().to_string(),
+                playlist,
+                title: url.trim().to_string(),
+                status: Status::Waiting,
+            },
+        );
+        let _ = self.tx.send((id, music_dir.join("YouTube")));
+    }
+
+    pub fn clear_finished(&self) {
+        self.jobs
+            .lock()
+            .unwrap()
+            .retain(|j| !matches!(j.status, Status::Done(_) | Status::Failed(_)));
+    }
+
+    pub fn busy(&self) -> bool {
+        self.jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|j| !matches!(j.status, Status::Done(_) | Status::Failed(_)))
+    }
+}
+
+pub fn looks_like_url(s: &str) -> bool {
+    let s = s.trim();
+    (s.starts_with("http://") || s.starts_with("https://"))
+        && (s.contains("youtube.com/")
+            || s.contains("youtu.be/")
+            || s.contains("music.youtube.com/"))
+}
+
+fn set(jobs: &Mutex<Vec<Job>>, id: u64, f: impl FnOnce(&mut Job)) {
+    if let Some(j) = jobs.lock().unwrap().iter_mut().find(|j| j.id == id) {
+        f(j);
+    }
+}
+
+fn worker(jobs: &Mutex<Vec<Job>>, id: u64, dir: &Path, repaint: &dyn Fn(), done: &Sender<()>) {
+    let url = match jobs.lock().unwrap().iter().find(|j| j.id == id) {
+        Some(j) => (j.url.clone(), j.playlist),
+        None => return,
+    };
+    let tools = match ensure_tools(&|m| {
+        set(jobs, id, |j| j.status = Status::Tools(m.to_string()));
+        repaint();
+    }) {
+        Ok(t) => t,
+        Err(e) => {
+            set(jobs, id, |j| j.status = Status::Failed(e));
+            return;
+        }
+    };
+    let _ = std::fs::create_dir_all(dir);
+    set(jobs, id, |j| j.status = Status::Downloading(0.0));
+    repaint();
+    match download(&tools, &url.0, url.1, dir, &mut |ev| {
+        match ev {
+            Ev::Progress(p, title) => set(jobs, id, |j| {
+                j.status = Status::Downloading(p);
+                if !title.is_empty() {
+                    j.title = title;
+                }
+            }),
+            Ev::File => {
+                let _ = done.send(());
+            }
+            Ev::Tagging => set(jobs, id, |j| j.status = Status::Tagging),
+        }
+        repaint();
+    }) {
+        Ok(n) if n > 0 => set(jobs, id, |j| j.status = Status::Done(n)),
+        Ok(_) => set(jobs, id, |j| {
+            j.status = Status::Failed("Heç nə yüklənmədi / Nothing was downloaded".into())
+        }),
+        Err(e) => set(jobs, id, |j| j.status = Status::Failed(e)),
+    }
+}
+
+// ------------------------------------------------------------------ alətlər
+
+pub struct Tools {
+    ytdlp: PathBuf,
+    deno: Option<PathBuf>,
+}
+
+fn tools_dir() -> PathBuf {
+    let d = crate::state::data_dir().join("tools");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn exe(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+fn ytdlp_asset() -> &'static str {
+    if cfg!(windows) {
+        "yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "yt-dlp_macos"
+    } else if cfg!(target_arch = "aarch64") {
+        "yt-dlp_linux_aarch64"
+    } else {
+        "yt-dlp_linux"
+    }
+}
+
+fn deno_target() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => return None,
+    })
+}
+
+fn fetch(url: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
+    let resp = ureq::get(url)
+        .header("User-Agent", "LiteMusic")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let total: u64 = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut r = resp.into_body().into_reader();
+    let mut out = Vec::with_capacity(total as usize);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut last = 0u64;
+    loop {
+        let n = r.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() as u64 - last > 1_000_000 {
+            last = out.len() as u64;
+            progress(last, total);
+        }
+    }
+    Ok(out)
+}
+
+fn write_exec(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("download");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn mb(n: u64) -> String {
+    format!("{:.0} MB", n as f64 / 1_048_576.0)
+}
+
+pub fn ensure_tools(msg: &dyn Fn(&str)) -> Result<Tools, String> {
+    let dir = tools_dir();
+    let ytdlp = dir.join(exe("yt-dlp"));
+    if !ytdlp.exists() {
+        msg("yt-dlp…");
+        let url = format!(
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/{}",
+            ytdlp_asset()
+        );
+        let b = fetch(&url, &|d, t| msg(&format!("yt-dlp {} / {}", mb(d), mb(t))))?;
+        write_exec(&ytdlp, &b)?;
+    } else if stale(&dir.join("yt-dlp.checked")) {
+        // YouTube tez-tez dəyişir: həftədə bir dəfə yt-dlp-ni yenilə
+        msg("yt-dlp update…");
+        let _ = hidden(Command::new(&ytdlp).arg("-U")).output();
+        let _ = std::fs::write(dir.join("yt-dlp.checked"), b"");
+    }
+    // YouTube indi JS mühərriki tələb edir — Deno (tək fayl)
+    let deno_path = dir.join(exe("deno"));
+    let mut deno = None;
+    if deno_path.exists() {
+        deno = Some(deno_path);
+    } else if let Some(sys) = which("deno") {
+        deno = Some(sys);
+    } else if let Some(target) = deno_target() {
+        msg("Deno…");
+        let url =
+            format!("https://github.com/denoland/deno/releases/latest/download/deno-{target}.zip");
+        let zip = fetch(&url, &|d, t| msg(&format!("Deno {} / {}", mb(d), mb(t))))?;
+        let mut a = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| e.to_string())?;
+        let mut f = a.by_name(&exe("deno")).map_err(|e| e.to_string())?;
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).map_err(|e| e.to_string())?;
+        write_exec(&deno_path, &b)?;
+        deno = Some(deno_path);
+    }
+    Ok(Tools { ytdlp, deno })
+}
+
+fn stale(marker: &Path) -> bool {
+    match std::fs::metadata(marker).and_then(|m| m.modified()) {
+        Ok(t) => t.elapsed().map(|e| e.as_secs() > 7 * 86400).unwrap_or(true),
+        Err(_) => {
+            let _ = std::fs::write(marker, b"");
+            false
+        }
+    }
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|p| p.join(exe(name)))
+        .find(|p| p.is_file())
+}
+
+/// Windows-da qara konsol pəncərəsi açılmasın.
+fn hidden(c: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c
+}
+
+// ------------------------------------------------------------------ yükləmə
+
+enum Ev {
+    Progress(f32, String),
+    File,
+    Tagging,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Info {
+    filepath: Option<String>,
+    title: Option<String>,
+    track: Option<String>,
+    artist: Option<String>,
+    creator: Option<String>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    album: Option<String>,
+    thumbnail: Option<String>,
+    id: Option<String>,
+}
+
+fn download(
+    t: &Tools,
+    url: &str,
+    playlist: bool,
+    dir: &Path,
+    ev: &mut dyn FnMut(Ev),
+) -> Result<usize, String> {
+    let mut cmd = Command::new(&t.ytdlp);
+    if let Some(d) = &t.deno {
+        cmd.arg("--js-runtimes")
+            .arg(format!("deno:{}", d.display()));
+    }
+    cmd.args([
+        "-f",
+        "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+        if playlist { "--yes-playlist" } else { "--no-playlist" },
+        "--no-overwrites",
+        "--encoding",
+        "utf-8",
+        "--windows-filenames",
+        "--newline",
+        "--progress",
+        "--progress-template",
+        "download:LMP %(progress._percent)s|%(info.title)s",
+        "--print",
+        "after_move:LMJ %(.{filepath,title,track,artist,creator,uploader,channel,album,thumbnail,id})j",
+        "-P",
+    ]);
+    cmd.arg(dir).args(["-o", "%(title).150B.%(ext)s"]).arg(url);
+    let mut child = hidden(&mut cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stderr = child.stderr.take().unwrap();
+    let errs = std::thread::spawn(move || {
+        let mut last = Vec::new();
+        let mut r = BufReader::new(stderr);
+        let mut raw = Vec::new();
+        while matches!(r.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+            let l = String::from_utf8_lossy(&raw).trim().to_string();
+            if l.starts_with("ERROR") {
+                last.push(l);
+            }
+            raw.clear();
+        }
+        last
+    });
+    let mut count = 0;
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        // Bir səhv bayt oxumanı dayandırmasın deyə xam oxu + itkisiz çevirmə
+        match out.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&raw);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = line.strip_prefix("LMP ") {
+            let (pct, title) = rest.split_once('|').unwrap_or((rest, ""));
+            let p = pct
+                .trim()
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f32>()
+                .unwrap_or(0.0)
+                .clamp(0.0, 100.0);
+            ev(Ev::Progress(p / 100.0, title.to_string()));
+        } else if let Some(js) = line.strip_prefix("LMJ ") {
+            if let Ok(info) = serde_json::from_str::<Info>(js) {
+                ev(Ev::Tagging);
+                if let Some(fp) = &info.filepath {
+                    let _ = tag(Path::new(fp), &info);
+                }
+                count += 1;
+                ev(Ev::File);
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let errs = errs.join().unwrap_or_default();
+    if !status.success() && count == 0 {
+        let msg = errs
+            .last()
+            .cloned()
+            .unwrap_or_else(|| format!("yt-dlp: {status}"));
+        return Err(msg.trim_start_matches("ERROR: ").to_string());
+    }
+    Ok(count)
+}
+
+/// " - Topic" kanalları (YouTube Music) və "VEVO" sonluqları ifaçı adından təmizlənir.
+fn clean_artist(s: &str) -> String {
+    let s = s.trim();
+    let s = s.strip_suffix(" - Topic").unwrap_or(s);
+    let s = s.strip_suffix("VEVO").unwrap_or(s);
+    s.trim().to_string()
+}
+
+fn tag(path: &Path, info: &Info) -> Result<(), String> {
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::prelude::{Accessor, TagExt};
+    use lofty::tag::Tag;
+
+    let mut f = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    let tt = f.primary_tag_type();
+    if f.primary_tag().is_none() {
+        f.insert_tag(Tag::new(tt));
+    }
+    let tag = f.primary_tag_mut().unwrap();
+
+    let mut title = info
+        .track
+        .clone()
+        .or_else(|| info.title.clone())
+        .unwrap_or_default();
+    let mut artist = info
+        .artist
+        .clone()
+        .or_else(|| info.creator.clone())
+        .or_else(|| {
+            info.uploader
+                .clone()
+                .or_else(|| info.channel.clone())
+                .map(|s| clean_artist(&s))
+        })
+        .unwrap_or_default();
+    // "İfaçı - Ad" başlıqlarını ayır (rəsmi ifaçı yoxdursa)
+    if info.artist.is_none() && info.track.is_none() {
+        if let Some((a, b)) = title.split_once(" - ") {
+            artist = a.trim().to_string();
+            title = b.trim().to_string();
+        }
+    }
+    // "(Official Video)" kimi əlavələri sil
+    for junk in [
+        "(Official Video)",
+        "(Official Music Video)",
+        "(Official Audio)",
+        "[Official Video]",
+        "(Lyrics)",
+        "(Audio)",
+        "(Lyric Video)",
+        "[Official Audio]",
+        "(Official Lyric Video)",
+    ] {
+        title = title.replace(junk, "");
+    }
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !title.is_empty() {
+        tag.set_title(title);
+    }
+    if !artist.is_empty() {
+        tag.set_artist(artist);
+    }
+    if let Some(a) = info.album.clone().filter(|a| !a.is_empty()) {
+        tag.set_album(a);
+    }
+
+    // Albom şəkli: əvvəl kvadrat YouTube Music üz qabığı, sonra adi miniatür (ortası kəsilir)
+    let thumb_urls: Vec<String> = info
+        .id
+        .iter()
+        .map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+        .chain(info.thumbnail.clone())
+        .collect();
+    for u in thumb_urls.iter().rev() {
+        if let Ok(bytes) = fetch(u, &|_, _| {}) {
+            if let Some(jpg) = square_cover(&bytes) {
+                tag.push_picture(
+                    Picture::unchecked(jpg)
+                        .pic_type(PictureType::CoverFront)
+                        .mime_type(MimeType::Jpeg)
+                        .build(),
+                );
+                break;
+            }
+        }
+    }
+    tag.save_to_path(path, WriteOptions::default())
+        .map_err(|e| e.to_string())
+}
+
+fn square_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w < 50 || h < 50 {
+        return None;
+    }
+    // hqdefault-da yuxarı/aşağı qara zolaqlar olur — onları da kəsən mərkəzi kvadrat
+    let side = w.min(h).min((w as f32 * 0.5625) as u32);
+    let img = img
+        .crop_imm((w - side) / 2, (h - side) / 2, side, side)
+        .resize(600, 600, image::imageops::FilterType::Triangle);
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.to_rgb8()
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .ok()?;
+    Some(out.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_and_cover() {
+        let src = "/tmp/lmtest/music/The Midnight - Sunset.m4a";
+        if !Path::new(src).exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("lm_yt_test.m4a");
+        std::fs::copy(src, &tmp).unwrap();
+        let info = Info {
+            title: Some("Aygün Kazımova - Gəl (Official Video)".into()),
+            uploader: Some("AygunKazimovaVEVO".into()),
+            ..Default::default()
+        };
+        tag(&tmp, &info).unwrap();
+        let t = crate::library::read_track(&tmp, "x".into(), 0, 0);
+        assert_eq!(t.title, "Gəl");
+        assert_eq!(t.artist, "Aygün Kazımova");
+
+        let info2 = Info {
+            title: Some("Sakit gecə".into()),
+            channel: Some("Röya - Topic".into()),
+            ..Default::default()
+        };
+        tag(&tmp, &info2).unwrap();
+        let t = crate::library::read_track(&tmp, "x".into(), 0, 0);
+        assert_eq!(
+            (t.title.as_str(), t.artist.as_str()),
+            ("Sakit gecə", "Röya")
+        );
+
+        // 16:9 miniatür → 600x600 kvadrat JPEG
+        let img =
+            image::RgbImage::from_fn(1280, 720, |x, _| image::Rgb([(x % 255) as u8, 80, 120]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let jpg = square_cover(png.get_ref()).unwrap();
+        let back = image::load_from_memory(&jpg).unwrap();
+        assert_eq!((back.width(), back.height()), (600, 600));
+        let _ = std::fs::remove_file(tmp);
+    }
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Lite Music
+Comment=Simple, fast music player
+Comment[az]=Sadə, sürətli musiqi pleyeri
+Exec=lite-music
+Icon=lite-music
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=az.corestudio.litemusic
+Terminal=false
