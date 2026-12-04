@@ -31,7 +31,9 @@ impl Engine {
     /// Səs cihazını lazım olanda açır (proqram səssiz açılsın, cihaz yoxdursa çökməsin).
     fn ensure(&mut self) -> Result<&Player, String> {
         if self.player.is_none() {
-            let mut sink = DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
+            let mut sink = DeviceSinkBuilder::open_default_sink().map_err(|e| {
+                format!("{} ({e})", crate::i18n::t("Səs cihazı açılmadı — qulaqlıq/dinamik qoşuludur?", "Couldn't open the audio device — are speakers/headphones connected?"))
+            })?;
             sink.log_on_drop(false);
             let p = Player::connect_new(sink.mixer());
             p.set_volume(self.volume);

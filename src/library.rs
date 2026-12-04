@@ -155,6 +155,10 @@ fn sort(t: &mut [Track]) {
 }
 
 fn finish(t: &mut Track) {
+    // fayl adlarından gələn ikiqat boşluqları sıx
+    if t.title.contains("  ") {
+        t.title = t.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
     t.search = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
 }
 

@@ -127,6 +127,26 @@ fn unknown_album() -> &'static str {
     t("Naməlum albom", "Unknown album")
 }
 
+/// Bir sətirlik mətn; sığmasa sonu "…" ilə kəsilir.
+fn elide(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    align: Align2,
+    text: impl AsRef<str>,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.as_ref().to_string(),
+        egui::TextFormat::simple(font, color),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(10.0));
+    let g = painter.layout_job(job);
+    let r = align.anchor_size(pos, g.size());
+    painter.galley(r.min, g, color);
+}
+
 // ------------------------------------------------------------ kiçik vidcetlər
 
 fn icon_btn(ui: &mut Ui, icon: Icon, size: f32, color: Color32, tip: &str) -> egui::Response {
@@ -290,12 +310,14 @@ fn track_row(
         egui::pos2(x, rect.top()),
         egui::pos2(x + text_w, rect.bottom()),
     ));
-    painter.text(
+    elide(
+        &painter,
         egui::pos2(x, rect.center().y - 9.0),
         Align2::LEFT_CENTER,
         &tr.title,
         FontId::proportional(14.5),
         title_col,
+        text_w,
     );
     let sub = match (tr.artist.is_empty(), tr.album.is_empty()) {
         (false, false) => format!("{} · {}", tr.artist, tr.album),
@@ -303,12 +325,14 @@ fn track_row(
         (true, false) => tr.album.clone(),
         _ => unknown_artist().to_string(),
     };
-    painter.text(
+    elide(
+        &painter,
         egui::pos2(x, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
         sub,
         FontId::proportional(12.5),
         TEXT2,
+        text_w,
     );
     // sağ: sevimli + müddət
     ui.painter().text(
@@ -664,6 +688,7 @@ fn nav_item(
     selected: bool,
     extra: Option<String>,
 ) -> egui::Response {
+    let has_extra = extra.is_some();
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
     if selected {
@@ -697,7 +722,8 @@ fn nav_item(
             rect.bottom(),
         ),
     ));
-    clip.text(
+    elide(
+        &clip,
         egui::pos2(rect.left() + 46.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
@@ -707,6 +733,7 @@ fn nav_item(
         } else {
             Color32::from_gray(200)
         },
+        rect.width() - 46.0 - if has_extra { 40.0 } else { 8.0 },
     );
     if let Some(e) = extra {
         ui.painter().text(
@@ -1364,19 +1391,23 @@ fn group_row(ui: &mut Ui, icon: Icon, title: &str, sub: &str) -> egui::Response 
         egui::pos2(ir.right() + 14.0, rect.top()),
         egui::pos2(rect.right() - 40.0, rect.bottom()),
     ));
-    p.text(
+    elide(
+        &p,
         egui::pos2(ir.right() + 14.0, rect.center().y - 9.0),
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(14.5),
         TEXT,
+        rect.right() - 54.0 - ir.right(),
     );
-    p.text(
+    elide(
+        &p,
         egui::pos2(ir.right() + 14.0, rect.center().y + 10.0),
         Align2::LEFT_CENTER,
         sub,
         FontId::proportional(12.5),
         TEXT2,
+        rect.right() - 54.0 - ir.right(),
     );
     ui.painter().text(
         egui::pos2(rect.right() - 16.0, rect.center().y),
@@ -1426,7 +1457,8 @@ fn album_grid(ui: &mut Ui, app: &mut App, list: &[(&String, &Album)], acts: &mut
                             egui::pos2(rect.left(), cr.bottom()),
                             egui::vec2(tile, 50.0),
                         ));
-                        p.text(
+                        elide(
+                            &p,
                             egui::pos2(rect.left(), cr.bottom() + 16.0),
                             Align2::LEFT_CENTER,
                             if a.name.is_empty() {
@@ -1436,8 +1468,10 @@ fn album_grid(ui: &mut Ui, app: &mut App, list: &[(&String, &Album)], acts: &mut
                             },
                             FontId::proportional(14.0),
                             TEXT,
+                            tile,
                         );
-                        p.text(
+                        elide(
+                            &p,
                             egui::pos2(rect.left(), cr.bottom() + 35.0),
                             Align2::LEFT_CENTER,
                             if a.artist.is_empty() {
@@ -1447,6 +1481,7 @@ fn album_grid(ui: &mut Ui, app: &mut App, list: &[(&String, &Album)], acts: &mut
                             },
                             FontId::proportional(12.5),
                             TEXT2,
+                            tile,
                         );
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                         let rels: Vec<String> = a
@@ -1677,7 +1712,8 @@ fn queue_panel(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 egui::pos2(cr.right() + 10.0, rect.top()),
                 egui::pos2(right, rect.bottom()),
             ));
-            p.text(
+            elide(
+                &p,
                 egui::pos2(cr.right() + 10.0, rect.center().y - 8.0),
                 Align2::LEFT_CENTER,
                 title,
@@ -1689,8 +1725,10 @@ fn queue_panel(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 } else {
                     TEXT
                 },
+                right - cr.right() - 10.0,
             );
-            p.text(
+            elide(
+                &p,
                 egui::pos2(cr.right() + 10.0, rect.center().y + 9.0),
                 Align2::LEFT_CENTER,
                 if artist.is_empty() {
@@ -1700,6 +1738,7 @@ fn queue_panel(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 },
                 FontId::proportional(12.0),
                 TEXT2,
+                right - cr.right() - 10.0,
             );
             let mut handled = false;
             if resp.hovered() {
@@ -1803,14 +1842,17 @@ fn player_bar(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     ));
     match &cur {
         Some(tr) => {
-            p.text(
+            elide(
+                &p,
                 egui::pos2(tx, full.center().y - 10.0),
                 Align2::LEFT_CENTER,
                 &tr.title,
                 FontId::new(15.0, FontFamily::Name(crate::fonts::BOLD.into())),
                 TEXT,
+                tw,
             );
-            p.text(
+            elide(
+                &p,
                 egui::pos2(tx, full.center().y + 11.0),
                 Align2::LEFT_CENTER,
                 if tr.artist.is_empty() {
@@ -1820,6 +1862,7 @@ fn player_bar(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 },
                 FontId::proportional(13.0),
                 TEXT2,
+                tw,
             );
             let hr = Rect::from_center_size(
                 egui::pos2(tx + tw + 22.0, full.center().y),

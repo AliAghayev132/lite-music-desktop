@@ -1,12 +1,14 @@
 [package]
 name = "lite-music"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Lite Music — sadə, sürətli musiqi pleyeri (Windows, macOS, Linux)"
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "persistence"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "persistence", "clipboard", "links", "accesskit"] }
+# winit-in standart özəllikləri (Wayland/GNOME-da pəncərə çərçivəsi və s.)
+winit = "0.30.13"
 egui_extras = { version = "0.38", features = ["svg", "image"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-aac", "symphonia-isomp4", "symphonia-flac", "symphonia-vorbis", "symphonia-wav", "symphonia-alac"] }
 lofty = "0.25"
