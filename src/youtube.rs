@@ -14,7 +14,8 @@ pub enum Status {
     Tools(String),
     Downloading(f32),
     Tagging,
-    Done(usize),
+    /// (yeni yüklənən, artıq kitabxanada olan)
+    Done(usize, usize),
     Failed(String),
 }
 
@@ -76,7 +77,7 @@ impl Downloader {
         self.jobs
             .lock()
             .unwrap()
-            .retain(|j| !matches!(j.status, Status::Done(_) | Status::Failed(_)));
+            .retain(|j| !matches!(j.status, Status::Done(..) | Status::Failed(_)));
     }
 
     pub fn busy(&self) -> bool {
@@ -84,7 +85,7 @@ impl Downloader {
             .lock()
             .unwrap()
             .iter()
-            .any(|j| !matches!(j.status, Status::Done(_) | Status::Failed(_)))
+            .any(|j| !matches!(j.status, Status::Done(..) | Status::Failed(_)))
     }
 }
 
@@ -135,7 +136,7 @@ fn worker(jobs: &Mutex<Vec<Job>>, id: u64, dir: &Path, repaint: &dyn Fn(), done:
         }
         repaint();
     }) {
-        Ok(n) if n > 0 => set(jobs, id, |j| j.status = Status::Done(n)),
+        Ok((n, e)) if n + e > 0 => set(jobs, id, |j| j.status = Status::Done(n, e)),
         Ok(_) => set(jobs, id, |j| {
             j.status = Status::Failed("Heç nə yüklənmədi / Nothing was downloaded".into())
         }),
@@ -327,7 +328,7 @@ fn download(
     playlist: bool,
     dir: &Path,
     ev: &mut dyn FnMut(Ev),
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     let mut cmd = Command::new(&t.ytdlp);
     if let Some(d) = &t.deno {
         cmd.arg("--js-runtimes")
@@ -347,6 +348,9 @@ fn download(
         "download:LMP %(progress._percent)s|%(info.title)s",
         "--print",
         "after_move:LMJ %(.{filepath,title,track,artist,creator,uploader,channel,album,thumbnail,id})j",
+        // Yükləmədən əvvəl son fayl adı — artıq varsa ona toxunmuruq
+        "--print",
+        "video:LMF %(filename)s",
         "-P",
     ]);
     cmd.arg(dir).args(["-o", "%(title).150B.%(ext)s"]).arg(url);
@@ -371,6 +375,8 @@ fn download(
         last
     });
     let mut count = 0;
+    let mut already = 0;
+    let mut existing = std::collections::HashSet::new();
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let mut raw = Vec::new();
     loop {
@@ -392,27 +398,37 @@ fn download(
                 .unwrap_or(0.0)
                 .clamp(0.0, 100.0);
             ev(Ev::Progress(p / 100.0, title.to_string()));
+        } else if let Some(f) = line.strip_prefix("LMF ") {
+            if Path::new(f.trim()).exists() {
+                existing.insert(PathBuf::from(f.trim()));
+            }
         } else if let Some(js) = line.strip_prefix("LMJ ") {
             if let Ok(info) = serde_json::from_str::<Info>(js) {
-                ev(Ev::Tagging);
-                if let Some(fp) = &info.filepath {
-                    let _ = tag(Path::new(fp), &info);
+                let fp = info.filepath.as_deref().map(Path::new);
+                if fp.map(|p| existing.contains(p)).unwrap_or(false) {
+                    // Artıq yüklənib: faylı yenidən yazmırıq (çalınırsa kəsilməsin)
+                    already += 1;
+                } else {
+                    ev(Ev::Tagging);
+                    if let Some(fp) = fp {
+                        let _ = tag(fp, &info);
+                    }
+                    count += 1;
+                    ev(Ev::File);
                 }
-                count += 1;
-                ev(Ev::File);
             }
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     let errs = errs.join().unwrap_or_default();
-    if !status.success() && count == 0 {
+    if !status.success() && count == 0 && already == 0 {
         let msg = errs
             .last()
             .cloned()
             .unwrap_or_else(|| format!("yt-dlp: {status}"));
         return Err(msg.trim_start_matches("ERROR: ").to_string());
     }
-    Ok(count)
+    Ok((count, already))
 }
 
 /// " - Topic" kanalları (YouTube Music) və "VEVO" sonluqları ifaçı adından təmizlənir.
@@ -495,6 +511,10 @@ fn tag(path: &Path, info: &Info) -> Result<(), String> {
     for u in thumb_urls.iter().rev() {
         if let Ok(bytes) = fetch(u, &|_, _| {}) {
             if let Some(jpg) = square_cover(&bytes) {
+                // Köhnə şəkilləri sil — təkrar yükləmədə ikinci şəkil yığılmasın
+                while !tag.pictures().is_empty() {
+                    tag.remove_picture(0);
+                }
                 tag.push_picture(
                     Picture::unchecked(jpg)
                         .pic_type(PictureType::CoverFront)
@@ -509,12 +529,53 @@ fn tag(path: &Path, info: &Info) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn square_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Kənarlardakı demək olar qara sətir/sütunları atır (hər tərəfdən ən çox 25%).
+fn content_box(img: &image::DynamicImage) -> (u32, u32, u32, u32) {
+    let g = img.to_luma8();
+    let (w, h) = g.dimensions();
+    let dark_row = |y: u32| {
+        let (mut sum, mut max) = (0u32, 0u8);
+        for x in (0..w).step_by(2) {
+            let v = g.get_pixel(x, y)[0];
+            sum += v as u32;
+            max = max.max(v);
+        }
+        sum / w.div_ceil(2) < 18 && max < 60
+    };
+    let dark_col = |x: u32| {
+        let (mut sum, mut max) = (0u32, 0u8);
+        for y in (0..h).step_by(2) {
+            let v = g.get_pixel(x, y)[0];
+            sum += v as u32;
+            max = max.max(v);
+        }
+        sum / h.div_ceil(2) < 18 && max < 60
+    };
+    let (mut y0, mut y1, mut x0, mut x1) = (0, h, 0, w);
+    while y0 < h / 4 && dark_row(y0) {
+        y0 += 1;
+    }
+    while y1 > h - h / 4 && dark_row(y1 - 1) {
+        y1 -= 1;
+    }
+    while x0 < w / 4 && dark_col(x0) {
+        x0 += 1;
+    }
+    while x1 > w - w / 4 && dark_col(x1 - 1) {
+        x1 -= 1;
+    }
+    (x0, y0, x1, y1)
+}
+
+pub fn square_cover(bytes: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = (img.width(), img.height());
-    if w < 50 || h < 50 {
+    if img.width() < 50 || img.height() < 50 {
         return None;
     }
+    // Miniatürün içindəki qara zolaqları (letterbox) kəs
+    let (x0, y0, x1, y1) = content_box(&img);
+    let img = img.crop_imm(x0, y0, x1 - x0, y1 - y0);
+    let (w, h) = (img.width(), img.height());
     // hqdefault-da yuxarı/aşağı qara zolaqlar olur — onları da kəsən mərkəzi kvadrat
     let side = w.min(h).min((w as f32 * 0.5625) as u32);
     let img = img
@@ -572,5 +633,21 @@ mod tests {
         let back = image::load_from_memory(&jpg).unwrap();
         assert_eq!((back.width(), back.height()), (600, 600));
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn trims_letterbox() {
+        // 640x480 miniatür: yuxarı/aşağı 60px qara, ortada 16:9 şəkil
+        let img = image::RgbImage::from_fn(640, 480, |x, y| {
+            if !(60..420).contains(&y) { image::Rgb([0, 0, 0]) } else { image::Rgb([200, (x % 200) as u8, 90]) }
+        });
+        let d = image::DynamicImage::ImageRgb8(img);
+        assert_eq!(content_box(&d), (0, 60, 640, 420));
+        let mut png = std::io::Cursor::new(Vec::new());
+        d.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let out = image::load_from_memory(&square_cover(png.get_ref()).unwrap()).unwrap().to_luma8();
+        // nəticədə qara zolaq qalmamalıdır
+        let top: u32 = (0..600).map(|x| out.get_pixel(x, 2)[0] as u32).sum::<u32>() / 600;
+        assert!(top > 60, "top row still dark: {top}");
     }
 }

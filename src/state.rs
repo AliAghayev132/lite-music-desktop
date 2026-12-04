@@ -45,6 +45,8 @@ pub struct Saved {
     pub queue_pos: usize,
     pub position: f64,
     pub show_queue: bool,
+    /// Pəncərəni bağlayanda tray-ə düş (Windows/macOS)
+    pub close_to_tray: bool,
 }
 
 impl Default for Saved {
@@ -65,6 +67,7 @@ impl Default for Saved {
             queue_pos: 0,
             position: 0.0,
             show_queue: true,
+            close_to_tray: true,
         }
     }
 }

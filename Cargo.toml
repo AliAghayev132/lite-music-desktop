@@ -1,6 +1,6 @@
 [package]
 name = "lite-music"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Lite Music — sadə, sürətli musiqi pleyeri (Windows, macOS, Linux)"
 license = "MIT"
@@ -28,6 +28,9 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = "0.28.0"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

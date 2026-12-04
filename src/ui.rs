@@ -44,6 +44,7 @@ enum Act {
     QMove(usize, bool),
     QClear,
     Modal(Modal),
+    Edit(String),
 }
 
 // ------------------------------------------------------------ qruplaşdırma (keşlənir)
@@ -74,20 +75,17 @@ fn groups(app: &mut App) -> Rc<Groups> {
             tracks: vec![],
         });
         a.tracks.push(i);
-        if !a.artist.eq_ignore_ascii_case(&tr.artist)
+        if tr.album.is_empty() {
+            a.artist.clear();
+        } else if !a.artist.eq_ignore_ascii_case(&tr.artist)
             && !a.artist.is_empty()
             && !tr.artist.is_empty()
         {
             a.artist = t("Müxtəlif ifaçılar", "Various artists").into();
         }
-        let name = if tr.artist.is_empty() {
-            String::new()
-        } else {
-            tr.artist.clone()
-        };
         artists
-            .entry(name.to_lowercase())
-            .or_insert_with(|| (name, vec![]))
+            .entry(tr.artist_key())
+            .or_insert_with(|| (tr.artist.clone(), vec![]))
             .1
             .push(i);
         folders.entry(tr.folder().to_string()).or_default().push(i);
@@ -436,6 +434,10 @@ fn track_menu(
     }
     if one {
         ui.separator();
+        if ui.button(t("Məlumatları redaktə et", "Edit info")).clicked() {
+            acts.push(Act::Edit(rels[0].clone()));
+            ui.close();
+        }
         if ui.button(t("Qovluqda göstər", "Show in folder")).clicked() {
             acts.push(Act::Reveal(rels[0].clone()));
             ui.close();
@@ -446,7 +448,7 @@ fn track_menu(
                 ui.close();
             }
             if !tr.artist.is_empty() && ui.button(t("İfaçıya keç", "Go to artist")).clicked() {
-                acts.push(Act::Go(View::Artist(tr.artist.to_lowercase())));
+                acts.push(Act::Go(View::Artist(tr.artist_key())));
                 ui.close();
             }
         }
@@ -516,9 +518,13 @@ fn track_list(
 // ------------------------------------------------------------ əsas
 
 impl eframe::App for App {
+    /// Pəncərə gizli (tray) olanda da çağırılır: növbəti mahnı, taymer, media düymələri.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.tick(&ctx);
         let mut acts: Vec<Act> = Vec::new();
 
         keyboard(self, &ctx, &mut acts);
@@ -627,6 +633,7 @@ fn apply(app: &mut App, a: Act) {
             app.mark_dirty();
         }
         Act::Modal(m) => app.modal = Some(m),
+        Act::Edit(r) => app.begin_edit(&r),
     }
 }
 
@@ -932,48 +939,31 @@ fn header(ui: &mut Ui, app: &mut App, title: &str, sub: &str, back: bool, acts: 
 }
 
 fn search_box(ui: &mut Ui, app: &mut App) {
-    let w = 260.0f32.min(ui.available_width() * 0.6);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 36.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, SURFACE2);
-    icons::image(icons::SEARCH, 16.0, TEXT2).paint_at(
-        ui,
-        Rect::from_center_size(
-            egui::pos2(rect.left() + 18.0, rect.center().y),
-            Vec2::splat(16.0),
-        ),
-    );
-    let inner = Rect::from_min_max(
-        egui::pos2(rect.left() + 34.0, rect.top()),
-        egui::pos2(rect.right() - 30.0, rect.bottom()),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    child.add(
+    // Adi, tək TextEdit: öz fonu və ikon üçün sol boşluq; ikonlar üstündən çəkilir
+    let w = 280.0f32.min(ui.available_width() * 0.6);
+    let r = ui.add_sized(
+        [w, 36.0],
         egui::TextEdit::singleline(&mut app.search)
             .id(egui::Id::unique("search"))
-            .frame(Frame::NONE)
-            .margin(Margin::symmetric(0, 9))
-            .hint_text(t(
-                "Mahnı, ifaçı, albom axtar…",
-                "Search songs, artists, albums…",
-            ))
-            .desired_width(inner.width()),
+            .frame(
+                Frame::new()
+                    .fill(SURFACE2)
+                    .inner_margin(Margin { left: 36, right: 30, top: 9, bottom: 9 }),
+            )
+            .hint_text(t("Mahnı, ifaçı, albom axtar…", "Search songs, artists, albums…")),
+    );
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect, 0.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+    }
+    icons::image(icons::SEARCH, 16.0, if r.has_focus() { ACCENT } else { TEXT2 }).paint_at(
+        ui,
+        Rect::from_center_size(egui::pos2(r.rect.left() + 18.0, r.rect.center().y), Vec2::splat(16.0)),
     );
     if !app.search.is_empty() {
-        let r = Rect::from_center_size(
-            egui::pos2(rect.right() - 16.0, rect.center().y),
-            Vec2::splat(22.0),
-        );
-        let resp = ui.interact(r, ui.scope_id().with("clr"), Sense::click());
-        icons::image(
-            icons::CLOSE,
-            14.0,
-            if resp.hovered() { TEXT } else { TEXT2 },
-        )
-        .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(14.0)));
+        let cr = Rect::from_center_size(egui::pos2(r.rect.right() - 16.0, r.rect.center().y), Vec2::splat(22.0));
+        let resp = ui.interact(cr, ui.scope_id().with("clr"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        icons::image(icons::CLOSE, 14.0, if resp.hovered() { TEXT } else { TEXT2 })
+            .paint_at(ui, Rect::from_center_size(cr.center(), Vec2::splat(14.0)));
         if resp.clicked() {
             app.search.clear();
         }
@@ -1100,32 +1090,27 @@ fn main_view(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 .iter()
                 .filter(|(k, _)| q.is_empty() || k.contains(&q))
                 .collect();
+            let root = app.s.music_dir.clone();
             simple_list(ui, list.len(), |ui, k| {
                 let (key, (name, tr)) = list[k];
                 let albums = tr
                     .iter()
+                    .filter(|&&i| !app.tracks[i].album.is_empty())
                     .map(|&i| app.tracks[i].album.to_lowercase())
                     .collect::<std::collections::HashSet<_>>()
                     .len();
-                let sub = format!(
-                    "{} {} · {} {}",
-                    tr.len(),
-                    t("mahnı", "songs"),
-                    albums,
-                    t("albom", "albums")
-                );
-                if group_row(
-                    ui,
-                    icons::PERSON,
-                    if name.is_empty() {
-                        unknown_artist()
-                    } else {
-                        name
-                    },
-                    &sub,
-                )
-                .clicked()
-                {
+                let sub = if albums > 0 {
+                    format!("{} {} · {} {}", tr.len(), t("mahnı", "songs"), albums, t("albom", "albums"))
+                } else {
+                    format!("{} {}", tr.len(), t("mahnı", "songs"))
+                };
+                // İfaçının ilk şəkilli mahnısının üz qabığı
+                let tex = tr
+                    .iter()
+                    .find(|&&i| app.tracks[i].has_art)
+                    .and_then(|&i| app.art.thumb(&root, &app.tracks[i]));
+                let title = if name.is_empty() { unknown_artist() } else { name };
+                if group_row_tex(ui, icons::PERSON, tex.as_ref(), title, &sub).clicked() {
                     acts.push(Act::Go(View::Artist(key.clone())));
                 }
             });
@@ -1375,6 +1360,10 @@ fn simple_list(ui: &mut Ui, n: usize, mut row: impl FnMut(&mut Ui, usize)) {
 }
 
 fn group_row(ui: &mut Ui, icon: Icon, title: &str, sub: &str) -> egui::Response {
+    group_row_tex(ui, icon, None, title, sub)
+}
+
+fn group_row_tex(ui: &mut Ui, icon: Icon, tex: Option<&TextureHandle>, title: &str, sub: &str) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
     if resp.hovered() {
@@ -1384,9 +1373,7 @@ fn group_row(ui: &mut Ui, icon: Icon, title: &str, sub: &str) -> egui::Response 
         egui::pos2(rect.left() + 12.0, rect.center().y - 20.0),
         Vec2::splat(40.0),
     );
-    ui.painter().rect_filled(ir, 0.0, SURFACE3);
-    icons::image(icon, 18.0, TEXT2)
-        .paint_at(ui, Rect::from_center_size(ir.center(), Vec2::splat(18.0)));
+    cover(ui, ir, tex, icon);
     let p = ui.painter_at(Rect::from_min_max(
         egui::pos2(ir.right() + 14.0, rect.top()),
         egui::pos2(rect.right() - 40.0, rect.bottom()),
@@ -1438,7 +1425,8 @@ fn album_grid(ui: &mut Ui, app: &mut App, list: &[(&String, &Album)], acts: &mut
                         let (rect, resp) =
                             ui.allocate_exact_size(egui::vec2(tile, row_h - 10.0), Sense::click());
                         let cr = Rect::from_min_size(rect.min, Vec2::splat(tile));
-                        let tex = app.art.thumb(&root, &app.tracks[a.tracks[0]]);
+                        let first = a.tracks.iter().copied().find(|&i| app.tracks[i].has_art).unwrap_or(a.tracks[0]);
+                        let tex = app.art.thumb(&root, &app.tracks[first]);
                         cover(ui, cr, tex.as_ref(), icons::ALBUM);
                         if resp.hovered() {
                             ui.painter()
@@ -1474,10 +1462,12 @@ fn album_grid(ui: &mut Ui, app: &mut App, list: &[(&String, &Album)], acts: &mut
                             &p,
                             egui::pos2(rect.left(), cr.bottom() + 35.0),
                             Align2::LEFT_CENTER,
-                            if a.artist.is_empty() {
-                                unknown_artist()
+                            if a.name.is_empty() {
+                                format!("{} {}", a.tracks.len(), t("mahnı", "songs"))
+                            } else if a.artist.is_empty() {
+                                unknown_artist().to_string()
                             } else {
-                                &a.artist
+                                a.artist.clone()
                             },
                             FontId::proportional(12.5),
                             TEXT2,
@@ -2097,8 +2087,11 @@ fn modals(ctx: &egui::Context, app: &mut App, acts: &mut Vec<Act>) {
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(10, 9)),
                 );
-                r.request_focus();
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                // Fokus yalnız açılanda verilir — hər kadrda versək Enter işləməz
+                if ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+                let enter = (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.add_space(16.0);
                 let mut save = enter;
                 ui.horizontal(|ui| {
@@ -2131,8 +2124,11 @@ fn modals(ctx: &egui::Context, app: &mut App, acts: &mut Vec<Act>) {
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(10, 9)),
                 );
-                r.request_focus();
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                // Fokus yalnız açılanda verilir — hər kadrda versək Enter işləməz
+                if ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+                let enter = (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.add_space(16.0);
                 let mut save = enter;
                 ui.horizontal(|ui| {
@@ -2166,6 +2162,7 @@ fn modals(ctx: &egui::Context, app: &mut App, acts: &mut Vec<Act>) {
                     app.modal = Some(Modal::Rename { idx, name });
                 }
             }
+            Modal::EditTags(e) => close = edit_modal(ui, app, e),
             Modal::DeletePlaylist(i) => {
                 ui.set_width(380.0);
                 let name = app
@@ -2219,6 +2216,82 @@ fn modals(ctx: &egui::Context, app: &mut App, acts: &mut Vec<Act>) {
         // Bağlanmış modalın bloklayan qatı növbəti klikdə qalmasın
         ctx.request_repaint();
     }
+}
+
+fn field(ui: &mut Ui, label: &str, v: &mut String) -> egui::Response {
+    ui.label(RichText::new(label).color(TEXT2).size(12.0));
+    let r = ui.add(egui::TextEdit::singleline(v).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)));
+    ui.add_space(8.0);
+    r
+}
+
+/// Mahnı məlumatlarını redaktə: ad, ifaçı, albom, nömrə, üz qabığı.
+fn edit_modal(ui: &mut Ui, app: &mut App, mut e: crate::app::TagEdit) -> bool {
+    ui.set_width(520.0);
+    let mut close = modal_title(ui, t("Məlumatları redaktə et", "Edit info"));
+    let mut enter = false;
+    ui.horizontal_top(|ui| {
+        // şəkil
+        ui.vertical(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(140.0), Sense::hover());
+            let root = app.s.music_dir.clone();
+            let tex = if e.remove_cover || e.new_cover.is_some() {
+                None
+            } else {
+                app.track(&e.rel).cloned().and_then(|tr| app.art.thumb(&root, &tr))
+            };
+            cover(ui, r, tex.as_ref(), icons::NOTE);
+            if let Some(p) = &e.new_cover {
+                ui.painter().rect_filled(Rect::from_min_size(r.left_bottom() - egui::vec2(0.0, 22.0), egui::vec2(140.0, 22.0)), 0.0, Color32::from_black_alpha(180));
+                elide(ui.painter(), r.left_bottom() + egui::vec2(6.0, -11.0), Align2::LEFT_CENTER, p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), FontId::proportional(11.5), ACCENT, 128.0);
+            }
+            ui.add_space(6.0);
+            if ui.add_sized([140.0, 30.0], egui::Button::new(t("Şəkli dəyiş", "Change cover"))).clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter(t("Şəkil", "Image"), &["jpg", "jpeg", "png", "webp"])
+                    .pick_file()
+                {
+                    e.new_cover = Some(p);
+                    e.remove_cover = false;
+                }
+            }
+            if ui.add_sized([140.0, 30.0], egui::Button::new(t("Şəkli sil", "Remove cover"))).clicked() {
+                e.remove_cover = true;
+                e.new_cover = None;
+            }
+        });
+        ui.add_space(14.0);
+        ui.vertical(|ui| {
+            let r = field(ui, t("Ad", "Title"), &mut e.title);
+            if ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            field(ui, t("İfaçı", "Artist"), &mut e.artist);
+            field(ui, t("Albom", "Album"), &mut e.album);
+            field(ui, t("Mahnının nömrəsi", "Track number"), &mut e.track_no);
+            enter = ui.input(|i| i.key_pressed(Key::Enter));
+        });
+    });
+    ui.add_space(6.0);
+    let mut save = enter;
+    ui.horizontal(|ui| {
+        if button(ui, t("Saxla", "Save"), true).clicked() {
+            save = true;
+        }
+        if button(ui, t("Ləğv et", "Cancel"), false).clicked() {
+            close = true;
+        }
+    });
+    if save {
+        match app.save_tags(&e) {
+            Ok(()) => app.notify(t("Yadda saxlandı", "Saved").into()),
+            Err(err) => app.notify(format!("{}: {err}", t("Yazılmadı", "Couldn't save"))),
+        }
+        close = true;
+    } else if !close {
+        app.modal = Some(Modal::EditTags(e));
+    }
+    close
 }
 
 fn modal_title(ui: &mut Ui, text: &str) -> bool {
@@ -2475,7 +2548,7 @@ fn yt_modal(ui: &mut Ui, app: &mut App) -> bool {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if jobs
                     .iter()
-                    .any(|j| matches!(j.status, Status::Done(_) | Status::Failed(_)))
+                    .any(|j| matches!(j.status, Status::Done(..) | Status::Failed(_)))
                     && ui
                         .add(
                             egui::Label::new(
@@ -2523,8 +2596,14 @@ fn yt_modal(ui: &mut Ui, app: &mut App) -> bool {
                                     TEXT2,
                                     Some(1.0),
                                 ),
-                                Status::Done(n) => {
-                                    (format!("✓ {} ({n})", t("Hazırdır", "Done")), ACCENT, None)
+                                Status::Done(n, e) => {
+                                    let txt = match (n, e) {
+                                        (0, _) => format!("✓ {}", t("Artıq kitabxanadadır", "Already in your library")),
+                                        (n, 0) if *n == 1 => format!("✓ {}", t("Hazırdır", "Done")),
+                                        (n, 0) => format!("✓ {} ({n})", t("Hazırdır", "Done")),
+                                        (n, e) => format!("✓ {} {n} · {} {e}", t("Yeni:", "New:"), t("artıq vardı:", "already had:")),
+                                    };
+                                    (txt, ACCENT, None)
                                 }
                                 Status::Failed(e) => (format!("✗ {e}"), DANGER, None),
                             };
@@ -2613,6 +2692,21 @@ fn settings_modal(ui: &mut Ui, app: &mut App) -> bool {
         }
     });
     ui.add_space(18.0);
+    if app.tray.is_some() {
+        section(ui, t("Pəncərəni bağlayanda", "When closing the window"));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if chip(ui, t("Arxa planda çal (tray)", "Keep playing in tray"), app.s.close_to_tray).clicked() {
+                app.s.close_to_tray = true;
+                app.mark_dirty();
+            }
+            if chip(ui, t("Proqramdan çıx", "Quit the app"), !app.s.close_to_tray).clicked() {
+                app.s.close_to_tray = false;
+                app.mark_dirty();
+            }
+        });
+        ui.add_space(18.0);
+    }
     section(ui, t("Qısayollar", "Shortcuts"));
     ui.add_space(4.0);
     for (k, v) in [

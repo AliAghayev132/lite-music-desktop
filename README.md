@@ -20,6 +20,9 @@ Faylları pəncərəyə sürüşdürüb buraxanda da həmin qovluğa köçürül
 - Yuxu taymeri (dəqiqə ilə və ya "bu mahnı bitəndə")
 - **YouTube linkindən yükləmə** — orijinal keyfiyyətdə M4A, ad/ifaçı/üz qabığı avtomatik yazılır; pleylist linkləri də
 - Klaviatura media düymələri və OS-un "indi oxunur" paneli (Windows, macOS, Linux/MPRIS)
+- Mahnı məlumatlarını redaktə: ad, ifaçı, albom, nömrə, üz qabığı (sağ klik → Məlumatları redaktə et)
+- Pəncərəni bağlayanda musiqi arxa planda çalmağa davam edir — sağ aşağıdakı ikondan (tray) açılır və ya tam bağlanır (Windows, macOS)
+- Proqram yalnız bir dəfə açılır: ikinci dəfə açanda mövcud pəncərə önə çıxır
 - Son mahnı və mövqe yadda qalır
 - Azərbaycanca / English
 - Formatlar: MP3, M4A/AAC, FLAC, ALAC, OGG Vorbis, WAV

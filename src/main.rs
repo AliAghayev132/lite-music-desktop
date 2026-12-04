@@ -5,15 +5,21 @@ mod eq;
 mod fonts;
 mod i18n;
 mod icons;
+mod instance;
 mod library;
 mod media;
 mod player;
 mod state;
 mod theme;
+mod tray;
 mod ui;
 mod youtube;
 
 fn main() -> eframe::Result {
+    // Artıq açıqdırsa, o pəncərəni önə çıxar və çıx
+    if !instance::acquire() {
+        return Ok(());
+    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Lite Music")

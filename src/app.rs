@@ -34,6 +34,20 @@ pub enum Modal {
     NewPlaylist { name: String, add: Vec<String> },
     Rename { idx: usize, name: String },
     DeletePlaylist(usize),
+    EditTags(TagEdit),
+}
+
+/// Mahnı məlumatlarının redaktəsi (ad, ifaçı, albom, nömrə, şəkil).
+#[derive(Clone, PartialEq)]
+pub struct TagEdit {
+    pub rel: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_no: String,
+    /// Yeni seçilmiş şəkil faylı
+    pub new_cover: Option<PathBuf>,
+    pub remove_cover: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,6 +88,10 @@ pub struct App {
     pub media: Option<crate::media::Media>,
     /// Albom/ifaçı/qovluq qrupları — kitabxana dəyişəndə yenidən hesablanır.
     pub groups: Option<std::rc::Rc<crate::ui::Groups>>,
+    pub tray: Option<crate::tray::Tray>,
+    show_req: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub quitting: bool,
+    pub hidden: bool,
 }
 
 impl App {
@@ -113,6 +131,10 @@ impl App {
             last_pos_save: Instant::now(),
             media: crate::media::Media::new(cc),
             groups: None,
+            tray: crate::tray::Tray::new(&ctx),
+            show_req: crate::instance::listen(ctx.clone()),
+            quitting: false,
+            hidden: false,
             s,
         };
         app.reindex();
@@ -556,6 +578,94 @@ impl App {
         self.mark_dirty();
     }
 
+    // ------------------------------------------------------------ məlumat redaktəsi
+
+    pub fn begin_edit(&mut self, rel: &str) {
+        let Some(t) = self.track(rel) else { return };
+        self.modal = Some(Modal::EditTags(TagEdit {
+            rel: rel.to_string(),
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            album: t.album.clone(),
+            track_no: if t.track_no > 0 { t.track_no.to_string() } else { String::new() },
+            new_cover: None,
+            remove_cover: false,
+        }));
+    }
+
+    /// Teqləri fayla yazır. Çalınan mahnıdırsa qısa dayandırıb eyni yerdən davam edir.
+    pub fn save_tags(&mut self, e: &TagEdit) -> Result<(), String> {
+        use lofty::config::WriteOptions;
+        use lofty::file::TaggedFileExt;
+        use lofty::picture::{MimeType, Picture, PictureType};
+        use lofty::prelude::{Accessor, TagExt};
+        use lofty::tag::Tag;
+
+        let path = self.s.music_dir.join(e.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let is_cur = self.current.as_deref() == Some(e.rel.as_str());
+        let (pos, was_playing) = (self.engine.position(), self.engine.is_playing());
+        if is_cur {
+            // Dekoder faylı oxuyarkən yazmayaq
+            self.engine.stop();
+        }
+        let cover = match &e.new_cover {
+            Some(p) => {
+                let b = std::fs::read(p).map_err(|x| x.to_string())?;
+                Some(crate::youtube::square_cover(&b).ok_or_else(|| crate::i18n::t("Şəkil oxunmadı", "Couldn't read the image").to_string())?)
+            }
+            None => None,
+        };
+        let res = (|| -> Result<(), String> {
+            let mut f = lofty::read_from_path(&path).map_err(|x| x.to_string())?;
+            if f.primary_tag().is_none() {
+                let tt = f.primary_tag_type();
+                f.insert_tag(Tag::new(tt));
+            }
+            let tag = f.primary_tag_mut().unwrap();
+            let v = e.title.trim();
+            if v.is_empty() { tag.remove_title() } else { tag.set_title(v.to_string()) }
+            let v = e.artist.trim();
+            if v.is_empty() { tag.remove_artist() } else { tag.set_artist(v.to_string()) }
+            let v = e.album.trim();
+            if v.is_empty() { tag.remove_album() } else { tag.set_album(v.to_string()) }
+            match e.track_no.trim().parse::<u32>() {
+                Ok(n) if n > 0 => tag.set_track(n),
+                _ => tag.remove_track(),
+            }
+            if e.remove_cover || cover.is_some() {
+                while !tag.pictures().is_empty() {
+                    tag.remove_picture(0);
+                }
+            }
+            if let Some(jpg) = cover.clone() {
+                tag.push_picture(Picture::unchecked(jpg).pic_type(PictureType::CoverFront).mime_type(MimeType::Jpeg).build());
+            }
+            tag.save_to_path(&path, WriteOptions::default()).map_err(|x| x.to_string())
+        })();
+
+        // Kitabxanada yenilə (fayl adı dəyişmir — pleylist və sevimlilər qorunur)
+        if let Some(&i) = self.by_rel.get(&e.rel) {
+            let meta = std::fs::metadata(&path).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut t = library::read_track(&path, e.rel.clone(), mtime, size);
+            t.search = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+            self.tracks[i] = t;
+            self.reindex();
+            library::save_cache(&self.s.music_dir, &self.tracks);
+            self.art.clear();
+        }
+        if is_cur {
+            let rel = e.rel.clone();
+            self.load(&rel, pos, was_playing);
+        }
+        res
+    }
+
     // ------------------------------------------------------------ köməkçilər
 
     pub fn notify(&mut self, s: String) {
@@ -610,8 +720,63 @@ impl App {
         }
     }
 
+    pub fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    pub fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        self.save_now();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Pəncərə bağlananda: tray varsa ora düş (musiqi davam edir), yoxsa çıx.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.tray.is_some() && self.s.close_to_tray && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+            self.save_now();
+        } else {
+            self.save_now();
+        }
+    }
+
     /// Hər kadrda: skan nəticəsi, mahnının bitməsi, taymer, saxlama, media düymələri.
     pub fn tick(&mut self, ctx: &egui::Context) {
+        self.handle_close(ctx);
+        if self.show_req.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.show_window(ctx);
+        }
+        let tray_events = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
+        for ev in tray_events {
+            match ev {
+                crate::tray::Ev::Show => self.show_window(ctx),
+                crate::tray::Ev::Toggle => self.toggle(),
+                crate::tray::Ev::Next => self.next(false),
+                crate::tray::Ev::Prev => self.prev(),
+                crate::tray::Ev::Quit => self.quit(ctx),
+            }
+        }
+        if self.tray.is_some() {
+            let playing = self.engine.is_playing();
+            let tip = self.current.as_deref().and_then(|r| self.track(r)).map(|t| {
+                if t.artist.is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.artist) }
+            });
+            if let Some(tr) = &mut self.tray {
+                tr.set_playing(playing);
+                if let Some(tip) = tip {
+                    tr.set_tooltip(&tip);
+                }
+            }
+        }
         self.poll_scan();
         self.art.poll();
         while self.dl.finished.try_recv().is_ok() {
@@ -780,7 +945,7 @@ impl Art {
         }
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.thumbs.clear();
         self.order.clear();
         self.pending.clear();
@@ -809,7 +974,9 @@ impl Art {
 
     /// Albom üzrə bir şəkil (eyni albomun mahnıları təkrar yüklənmir).
     pub fn thumb(&mut self, root: &Path, t: &Track) -> Option<TextureHandle> {
-        let key = if t.album.is_empty() {
+        // Eyni albomun şəkilli mahnıları bir şəkli paylaşır; şəkilsiz mahnı ayrıca yoxlanır
+        // (qovluqdakı cover.jpg üçün) və albomun keşini "şəkil yoxdur" ilə korlamır.
+        let key = if t.album.is_empty() || !t.has_art {
             t.rel.clone()
         } else {
             t.album_key()

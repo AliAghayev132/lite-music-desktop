@@ -37,22 +37,26 @@ impl Track {
     pub fn folder(&self) -> &str {
         self.rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
     }
+    /// Albomu olmayan mahnılar bir "Naməlum albom"da toplanır (siyahının sonunda).
     pub fn album_key(&self) -> String {
-        format!(
-            "{}\u{1f}{}",
-            self.album.to_lowercase(),
-            self.album_artist_key()
-        )
-    }
-    fn album_artist_key(&self) -> String {
-        // "Naməlum albom"u ifaçıya görə ayırırıq ki, bütün tək mahnılar bir albomda qarışmasın
         if self.album.is_empty() {
-            self.artist.to_lowercase()
+            UNKNOWN.to_string()
         } else {
-            String::new()
+            self.album.to_lowercase()
+        }
+    }
+    /// İfaçı açarı; naməlum ifaçı siyahının sonunda.
+    pub fn artist_key(&self) -> String {
+        if self.artist.is_empty() {
+            UNKNOWN.to_string()
+        } else {
+            self.artist.to_lowercase()
         }
     }
 }
+
+/// Sıralamada ən sonda gəlsin deyə.
+pub const UNKNOWN: &str = "\u{10FFFF}";
 
 #[derive(Default)]
 pub struct Scan {

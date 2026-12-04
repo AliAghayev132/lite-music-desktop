@@ -20,7 +20,7 @@ pub fn apply(ctx: &egui::Context) {
     *v = egui::Visuals::dark();
     v.panel_fill = SURFACE;
     v.window_fill = SURFACE2;
-    v.extreme_bg_color = SURFACE2;
+    v.extreme_bg_color = SURFACE; // mətn sahələri pəncərədən tünd olsun ki, görünsün
     v.faint_bg_color = SURFACE2;
     v.window_corner_radius = CornerRadius::ZERO;
     v.menu_corner_radius = CornerRadius::ZERO;
