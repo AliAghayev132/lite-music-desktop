@@ -21,6 +21,7 @@ fn main() -> eframe::Result {
     if !instance::acquire() {
         return Ok(());
     }
+    memory::start_logger();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Lite Music")
