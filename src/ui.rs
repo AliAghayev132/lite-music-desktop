@@ -1325,7 +1325,7 @@ fn detail_header(
         let root = app.s.music_dir.clone();
         let tex = idx
             .first()
-            .and_then(|&i| app.art.thumb(&root, &app.tracks[i]));
+            .and_then(|&i| app.art.thumb_m(&root, &app.tracks[i]));
         cover(ui, r, tex.as_ref(), icons::ALBUM);
         ui.add_space(14.0);
         ui.vertical(|ui| {
@@ -1426,7 +1426,7 @@ fn album_grid(ui: &mut Ui, app: &mut App, list: &[(&String, &Album)], acts: &mut
                             ui.allocate_exact_size(egui::vec2(tile, row_h - 10.0), Sense::click());
                         let cr = Rect::from_min_size(rect.min, Vec2::splat(tile));
                         let first = a.tracks.iter().copied().find(|&i| app.tracks[i].has_art).unwrap_or(a.tracks[0]);
-                        let tex = app.art.thumb(&root, &app.tracks[first]);
+                        let tex = app.art.thumb_m(&root, &app.tracks[first]);
                         cover(ui, cr, tex.as_ref(), icons::ALBUM);
                         if resp.hovered() {
                             ui.painter()
@@ -1579,12 +1579,8 @@ fn now_playing(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     ui.add_space(10.0);
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-        let big = app
-            .art
-            .big
-            .as_ref()
-            .filter(|b| b.0 == rel)
-            .and_then(|b| b.1.clone());
+        let root = app.s.music_dir.clone();
+        let big = app.art.big(&root, &rel);
         cover(ui, r, big.as_ref(), icons::NOTE);
         ui.add_space(18.0);
         ui.add(egui::Label::new(bold(&tr.title, 26.0)).truncate());
@@ -2238,7 +2234,7 @@ fn edit_modal(ui: &mut Ui, app: &mut App, mut e: crate::app::TagEdit) -> bool {
             let tex = if e.remove_cover || e.new_cover.is_some() {
                 None
             } else {
-                app.track(&e.rel).cloned().and_then(|tr| app.art.thumb(&root, &tr))
+                app.track(&e.rel).cloned().and_then(|tr| app.art.thumb_m(&root, &tr))
             };
             cover(ui, r, tex.as_ref(), icons::NOTE);
             if let Some(p) = &e.new_cover {

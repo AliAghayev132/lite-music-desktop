@@ -6,7 +6,7 @@ use crate::player::Engine;
 use crate::state::{Playlist, Repeat, Saved};
 use crate::youtube::Downloader;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -92,6 +92,10 @@ pub struct App {
     show_req: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub quitting: bool,
     pub hidden: bool,
+    /// Gizlətmə gözləyir: əvvəl şəkillər buraxılır, bir kadr sonra pəncərə gizlənir.
+    hide_in: u8,
+    /// Gizləndikdən sonra yaddaşı OS-a qaytarma vaxtı.
+    trim_at: Option<Instant>,
 }
 
 impl App {
@@ -135,6 +139,8 @@ impl App {
             show_req: crate::instance::listen(ctx.clone()),
             quitting: false,
             hidden: false,
+            hide_in: 0,
+            trim_at: None,
             s,
         };
         app.reindex();
@@ -288,13 +294,11 @@ impl App {
             Ok(()) => {
                 self.current = Some(rel.to_string());
                 self.error = None;
-                self.art.want_big(&self.s.music_dir, rel);
                 self.update_media();
                 true
             }
             Err(e) => {
                 self.current = Some(rel.to_string());
-                self.art.want_big(&self.s.music_dir, rel);
                 self.error = Some(e.clone());
                 self.notify(format!("{}: {e}", crate::i18n::t("Oxunmadı", "Can't play")));
                 false
@@ -722,6 +726,9 @@ impl App {
 
     pub fn show_window(&mut self, ctx: &egui::Context) {
         self.hidden = false;
+        self.hide_in = 0;
+        self.art.paused = false;
+        self.trim_at = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -741,8 +748,11 @@ impl App {
         }
         if self.tray.is_some() && self.s.close_to_tray && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.hidden = true;
+            // Şəkilləri burax; GPU-dakı teksturlar yalnız çəkiliş zamanı silinir,
+            // ona görə pəncərəni bir-iki kadr sonra gizlədirik.
+            self.art.release();
+            self.hide_in = 2;
+            ctx.request_repaint();
             self.save_now();
         } else {
             self.save_now();
@@ -752,6 +762,24 @@ impl App {
     /// Hər kadrda: skan nəticəsi, mahnının bitməsi, taymer, saxlama, media düymələri.
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.handle_close(ctx);
+        if self.hide_in > 0 {
+            self.hide_in -= 1;
+            if self.hide_in == 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden = true;
+                self.trim_at = Some(Instant::now() + Duration::from_secs(2));
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        if let Some(t) = self.trim_at {
+            if Instant::now() >= t {
+                self.trim_at = None;
+                crate::memory::trim();
+            } else {
+                ctx.request_repaint_after(t - Instant::now());
+            }
+        }
         if self.show_req.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.show_window(ctx);
         }
@@ -906,19 +934,28 @@ pub fn reveal_path(path: &Path) {
 // ------------------------------------------------------------ albom şəkilləri
 
 /// Şəkillər arxa axında oxunub kiçildilir; yalnız görünən olanlar yüklənir, sayı məhduddur.
+///
+/// RAM üçün iki ölçü var: siyahı sətirləri (≤60 px) üçün kiçik, albom plitələri üçün orta.
+/// Hər ölçünün öz limiti var; dolanda ən çoxdan istifadə olunmayan şəkil atılır (LRU).
 pub struct Art {
     pub ctx: egui::Context,
-    thumbs: HashMap<String, Option<TextureHandle>>,
-    order: VecDeque<String>,
+    thumbs: HashMap<String, (Option<TextureHandle>, u64)>,
+    tick: u64,
+    /// Pəncərə gizlidir/gizlənir: yeni şəkil yükləmə.
+    pub paused: bool,
     pending: HashSet<String>,
     req: Sender<(String, PathBuf, u32)>,
     res: Receiver<(String, Option<ColorImage>)>,
-    pub big: Option<(String, Option<TextureHandle>)>,
+    big: Option<(String, Option<TextureHandle>)>,
 }
 
-const THUMB: u32 = 160;
+/// Siyahı sətirləri, alt panel, növbə (ekranda 34–60 px; 1.5x miqyasda da kəskin qalır).
+const SMALL: u32 = 96;
+/// Albom/ifaçı plitələri (ekranda 140–168 px).
+const MEDIUM: u32 = 176;
 const BIG: u32 = 640;
-const MAX_THUMBS: usize = 600;
+const MAX_SMALL: usize = 240; // ən çox ~9 MB
+const MAX_MEDIUM: usize = 48; // ən çox ~6 MB
 
 impl Art {
     fn new(ctx: egui::Context) -> Art {
@@ -937,7 +974,8 @@ impl Art {
         Art {
             ctx,
             thumbs: HashMap::new(),
-            order: VecDeque::new(),
+            tick: 0,
+            paused: false,
             pending: HashSet::new(),
             req,
             res,
@@ -947,14 +985,23 @@ impl Art {
 
     pub fn clear(&mut self) {
         self.thumbs.clear();
-        self.order.clear();
         self.pending.clear();
         self.big = None;
+    }
+
+    /// Pəncərə gizlənəndə: bütün şəkilləri burax (yenidən açılanda diskdən oxunur).
+    pub fn release(&mut self) {
+        self.paused = true;
+        self.clear();
+        self.thumbs.shrink_to_fit();
     }
 
     fn poll(&mut self) {
         while let Ok((key, img)) = self.res.try_recv() {
             self.pending.remove(&key);
+            if self.paused {
+                continue;
+            }
             let tex = img.map(|i| self.ctx.load_texture(&key, i, TextureOptions::LINEAR));
             if let Some(k) = key.strip_prefix("big:") {
                 if self.big.as_ref().map(|b| b.0 == k).unwrap_or(false) {
@@ -962,42 +1009,84 @@ impl Art {
                 }
                 continue;
             }
-            self.thumbs.insert(key.clone(), tex);
-            self.order.push_back(key);
-            while self.order.len() > MAX_THUMBS {
-                if let Some(old) = self.order.pop_front() {
-                    self.thumbs.remove(&old);
+            self.tick += 1;
+            let medium = key.starts_with("m:");
+            self.thumbs.insert(key, (tex, self.tick));
+            self.evict(medium);
+        }
+    }
+
+    /// Limit aşılıbsa, həmin ölçüdən ən köhnə istifadə olunanı at.
+    fn evict(&mut self, medium: bool) {
+        let max = if medium { MAX_MEDIUM } else { MAX_SMALL };
+        let prefix = if medium { "m:" } else { "s:" };
+        let mut n = self.thumbs.keys().filter(|k| k.starts_with(prefix)).count();
+        while n > max {
+            let oldest = self
+                .thumbs
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .min_by_key(|(_, v)| v.1)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    self.thumbs.remove(&k);
+                    n -= 1;
                 }
+                None => break,
             }
         }
     }
 
-    /// Albom üzrə bir şəkil (eyni albomun mahnıları təkrar yüklənmir).
+    /// Kiçik şəkil (siyahı sətirləri, alt panel). Albom üzrə bir şəkil paylaşılır.
     pub fn thumb(&mut self, root: &Path, t: &Track) -> Option<TextureHandle> {
+        self.get(root, t, false)
+    }
+
+    /// Orta ölçülü şəkil (albom/ifaçı plitələri).
+    pub fn thumb_m(&mut self, root: &Path, t: &Track) -> Option<TextureHandle> {
+        self.get(root, t, true)
+    }
+
+    fn get(&mut self, root: &Path, t: &Track, medium: bool) -> Option<TextureHandle> {
         // Eyni albomun şəkilli mahnıları bir şəkli paylaşır; şəkilsiz mahnı ayrıca yoxlanır
         // (qovluqdakı cover.jpg üçün) və albomun keşini "şəkil yoxdur" ilə korlamır.
-        let key = if t.album.is_empty() || !t.has_art {
+        let base = if t.album.is_empty() || !t.has_art {
             t.rel.clone()
         } else {
             t.album_key()
         };
-        if let Some(v) = self.thumbs.get(&key) {
-            return v.clone();
+        if self.paused {
+            return None;
+        }
+        let key = format!("{}{base}", if medium { "m:" } else { "s:" });
+        self.tick += 1;
+        if let Some(v) = self.thumbs.get_mut(&key) {
+            v.1 = self.tick;
+            return v.0.clone();
         }
         if !self.pending.contains(&key) {
             self.pending.insert(key.clone());
-            let _ = self.req.send((key, t.path(root), THUMB));
+            let size = if medium { MEDIUM } else { SMALL };
+            let _ = self.req.send((key, t.path(root), size));
         }
         None
     }
 
-    fn want_big(&mut self, root: &Path, rel: &str) {
-        if self.big.as_ref().map(|b| b.0 == rel).unwrap_or(false) {
-            return;
+    /// Böyük üz qabığı — yalnız "İndi oxunur" ekranı açıq olanda istənir və tək saxlanılır.
+    pub fn big(&mut self, root: &Path, rel: &str) -> Option<TextureHandle> {
+        if self.paused {
+            return None;
         }
-        self.big = Some((rel.to_string(), None));
-        let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let _ = self.req.send((format!("big:{rel}"), path, BIG));
+        match &self.big {
+            Some((r, tex)) if r == rel => tex.clone(),
+            _ => {
+                self.big = Some((rel.to_string(), None));
+                let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let _ = self.req.send((format!("big:{rel}"), path, BIG));
+                None
+            }
+        }
     }
 }
 

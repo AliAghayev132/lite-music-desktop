@@ -1,7 +1,12 @@
 //! Sistem şriftləri: hər OS-un öz UI şrifti (native görünüş) + bold variant +
 //! kiril/ərəb/CJK mahnı adları üçün ehtiyat şriftlər. Proqramın içinə şrift qoymuruq (ölçü kiçik qalır).
+//!
+//! Şrift faylları oxunub kopyalanmır, yaddaşa "map" olunur: OS yalnız lazım olan hissələri
+//! (istifadə olunan hərflərin cədvəlləri) oxuyur və bu səhifələr proqramın şəxsi RAM-ına sayılmır.
+//! Əvvəllər CJK/emoji şriftləri tam oxunurdu — Windows-da ~50 MB boşuna RAM.
 
 use eframe::egui::{FontData, FontDefinitions, FontFamily};
+use eframe::epaint::text::Blob;
 use std::sync::Arc;
 
 pub const BOLD: &str = "bold";
@@ -70,8 +75,19 @@ fn candidates() -> (
     }
 }
 
-fn load(paths: &[&str]) -> Option<Vec<u8>> {
-    paths.iter().find_map(|p| std::fs::read(p).ok())
+/// Faylı yaddaşa map edir (kopyalamadan). Map alınmasa, adi oxumaya düşür.
+fn map(path: &str) -> Option<FontData> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: sistem şriftləri proqram işləyərkən dəyişdirilmir; Windows map olunmuş faylı kilidləyir.
+    let blob: Blob = match unsafe { memmap2::Mmap::map(&file) } {
+        Ok(m) => Arc::new(m),
+        Err(_) => Arc::new(std::fs::read(path).ok()?),
+    };
+    Some(FontData::from_blob(blob, 0))
+}
+
+fn load(paths: &[&str]) -> Option<FontData> {
+    paths.iter().find_map(|p| map(p))
 }
 
 pub fn definitions() -> FontDefinitions {
@@ -79,10 +95,8 @@ pub fn definitions() -> FontDefinitions {
     let (regular, bold, fallbacks) = candidates();
 
     // Adi mətn: sistem şrifti birinci, egui-nin öz şriftləri (emoji daxil) ehtiyat kimi qalır
-    if let Some(b) = load(regular) {
-        fonts
-            .font_data
-            .insert("sys".into(), Arc::new(FontData::from_owned(b)));
+    if let Some(f) = load(regular) {
+        fonts.font_data.insert("sys".into(), Arc::new(f));
         fonts
             .families
             .get_mut(&FontFamily::Proportional)
@@ -90,11 +104,9 @@ pub fn definitions() -> FontDefinitions {
             .insert(0, "sys".into());
     }
     for (i, path) in fallbacks.iter().enumerate() {
-        if let Ok(b) = std::fs::read(path) {
+        if let Some(f) = map(path) {
             let name = format!("fb{i}");
-            fonts
-                .font_data
-                .insert(name.clone(), Arc::new(FontData::from_owned(b)));
+            fonts.font_data.insert(name.clone(), Arc::new(f));
             fonts
                 .families
                 .get_mut(&FontFamily::Proportional)
@@ -105,10 +117,8 @@ pub fn definitions() -> FontDefinitions {
 
     // Bold ailəsi: sistem bold şrifti, sonra adi ailə (çatışmayan simvollar üçün)
     let mut bold_family = Vec::new();
-    if let Some(b) = load(bold) {
-        fonts
-            .font_data
-            .insert("sysbold".into(), Arc::new(FontData::from_owned(b)));
+    if let Some(f) = load(bold) {
+        fonts.font_data.insert("sysbold".into(), Arc::new(f));
         bold_family.push("sysbold".to_string());
     }
     bold_family.extend(fonts.families[&FontFamily::Proportional].iter().cloned());

@@ -1,6 +1,6 @@
 [package]
 name = "lite-music"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 description = "Lite Music — sadə, sürətli musiqi pleyeri (Windows, macOS, Linux)"
 license = "MIT"
@@ -21,6 +21,7 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "p
 ureq = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 fastrand = "2"
+memmap2 = "0.9"
 souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 
 [profile.release]
@@ -34,6 +35,11 @@ tray-icon = "0.28.0"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+
+[features]
+# Sınaq: wgpu (DirectX 12/Vulkan/Metal) renderini də daxil et; exe adında "wgpu" varsa o işlədilir.
+default = ["wgpu"]
+wgpu = ["eframe/wgpu"]
 
 [build-dependencies]
 winresource = "0.1"
