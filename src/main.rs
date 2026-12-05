@@ -3,6 +3,7 @@
 mod app;
 mod eq;
 mod fonts;
+mod hotkeys;
 mod i18n;
 mod icons;
 mod instance;
@@ -11,6 +12,7 @@ mod media;
 mod memory;
 mod player;
 mod state;
+mod stream;
 mod theme;
 mod tray;
 mod ui;

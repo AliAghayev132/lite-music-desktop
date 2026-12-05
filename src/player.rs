@@ -54,6 +54,32 @@ impl Engine {
             b = b.with_hint(&ext.to_ascii_lowercase());
         }
         let dec = b.build().map_err(|e| e.to_string())?;
+        self.start(dec, start, play)
+    }
+
+    /// Onlayn mahnı: arxa axında endirilən M4A axını (diskə yazılmır).
+    pub fn load_stream(
+        &mut self,
+        s: crate::stream::HttpStream,
+        start: f64,
+        play: bool,
+    ) -> Result<(), String> {
+        let len = s.len();
+        let dec = DecoderBuilder::new()
+            .with_data(s)
+            .with_byte_len(len)
+            .with_hint("m4a")
+            .with_mime_type("audio/mp4")
+            .with_seekable(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        self.start(dec, start, play)
+    }
+
+    fn start<R>(&mut self, dec: rodio::Decoder<R>, start: f64, play: bool) -> Result<(), String>
+    where
+        R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+    {
         let eq = self.eq.clone();
         let p = match self.ensure() {
             Ok(p) => p,

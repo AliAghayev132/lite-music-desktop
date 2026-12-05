@@ -3,7 +3,9 @@
 
 use crate::library::{self, Scan, Track};
 use crate::player::Engine;
-use crate::state::{Playlist, Repeat, Saved};
+use crate::hotkeys::{Action, Hotkeys};
+use crate::state::{OnlineList, Playlist, Repeat, Saved};
+use crate::stream::HttpStream;
 use crate::youtube::Downloader;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +25,8 @@ pub enum View {
     Favorites,
     Playlist(usize),
     NowPlaying,
+    /// Son onlayn (YouTube) pleylist
+    Online,
 }
 
 #[derive(Clone, PartialEq)]
@@ -96,7 +100,48 @@ pub struct App {
     hide_in: u8,
     /// Gizləndikdən sonra yaddaşı OS-a qaytarma vaxtı.
     trim_at: Option<Instant>,
+
+    /// Onlayn mahnılar: "yt:ID" → Track (kitabxanada yoxdur, yalnız növbədə/siyahıda)
+    pub online: HashMap<String, Track>,
+    /// Hazırlanan onlayn mahnı (link alınır, ilk hissə endirilir)
+    stream_job: Option<StreamJob>,
+    /// Alınmış səs linkləri (bir neçə saat etibarlıdır) — növbəti mahnı əvvəlcədən hazırlanır
+    url_cache: HashMap<String, (String, Instant)>,
+    url_tx: Sender<(String, Result<String, String>)>,
+    url_rx: Receiver<(String, Result<String, String>)>,
+    url_pending: HashSet<String>,
+    /// Açılışda bərpa olunan onlayn mahnı: şəbəkəyə yalnız "Oynat" basılanda gedilir
+    lazy: Option<(String, f64)>,
+    /// Onlayn pleylist yüklənərkən vəziyyət mətni
+    pub online_busy: Option<String>,
+    online_rx: Option<Receiver<OnlineMsg>>,
+
+    pub hotkeys: Option<Hotkeys>,
+    /// Mini pleyer açıqdır
+    pub mini: bool,
+    /// Mini pleyerdə növbə siyahısı göstərilir
+    pub mini_list: bool,
+    /// Mini pleyer fokus alıb (fokus itəndə bağlanır)
+    pub mini_focused: bool,
+    pub mini_opened: Option<Instant>,
+    /// Ayarlarda yeni qısayol yazılır: (hərəkət, yazılmış addımlar, son düymənin vaxtı)
+    pub capture: Option<(Action, Vec<crate::hotkeys::Step>, Instant)>,
 }
+
+struct StreamJob {
+    rel: String,
+    start: f64,
+    play: bool,
+    rx: Receiver<Result<HttpStream, String>>,
+}
+
+enum OnlineMsg {
+    Status(String),
+    Done(Result<OnlineList, String>, bool),
+}
+
+/// Səs linkinin etibarlılıq müddəti (YouTube ~6 saat verir).
+const URL_TTL: Duration = Duration::from_secs(4 * 3600);
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
@@ -111,6 +156,7 @@ impl App {
         let engine = Engine::new(eq, if s.muted { 0.0 } else { s.volume });
         let tracks = library::load_cache(&s.music_dir);
         let c2 = ctx.clone();
+        let (url_tx, url_rx) = channel();
         let mut app = App {
             by_rel: HashMap::new(),
             tracks,
@@ -141,14 +187,37 @@ impl App {
             hidden: false,
             hide_in: 0,
             trim_at: None,
+            online: HashMap::new(),
+            stream_job: None,
+            url_cache: HashMap::new(),
+            url_tx,
+            url_rx,
+            url_pending: HashSet::new(),
+            lazy: None,
+            online_busy: None,
+            online_rx: None,
+            hotkeys: Hotkeys::new(&ctx),
+            mini: false,
+            mini_list: false,
+            mini_focused: false,
+            mini_opened: None,
+            capture: None,
             s,
         };
         app.reindex();
+        app.rebuild_online();
+        app.apply_hotkeys();
         app.rescan();
         // Son mahnını bərpa et (pauzada, qaldığı yerdən)
         if let Some(rel) = app.s.queue.get(app.s.queue_pos).cloned() {
-            if app.by_rel.contains_key(&rel) {
-                let pos = app.s.position;
+            let pos = app.s.position;
+            if crate::stream::is_online(&rel) {
+                // Onlayn: açılışda şəbəkəyə getmə, yalnız göstər
+                if app.online.contains_key(&rel) {
+                    app.current = Some(rel.clone());
+                    app.lazy = Some((rel, pos));
+                }
+            } else if app.by_rel.contains_key(&rel) {
                 app.load(&rel, pos, false);
             }
         }
@@ -166,7 +235,10 @@ impl App {
     }
 
     pub fn track(&self, rel: &str) -> Option<&Track> {
-        self.by_rel.get(rel).map(|&i| &self.tracks[i])
+        self.by_rel
+            .get(rel)
+            .map(|&i| &self.tracks[i])
+            .or_else(|| self.online.get(rel))
     }
 
     // ------------------------------------------------------------ kitabxana
@@ -217,7 +289,11 @@ impl App {
                         .s
                         .queue
                         .iter()
-                        .filter(|r| self.by_rel.contains_key(*r) || Some(*r) == cur.as_ref())
+                        .filter(|r| {
+                            self.by_rel.contains_key(*r)
+                                || crate::stream::is_online(r)
+                                || Some(*r) == cur.as_ref()
+                        })
                         .cloned()
                         .collect();
                     if keep.len() != before {
@@ -286,6 +362,12 @@ impl App {
     // ------------------------------------------------------------ oynatma
 
     fn load(&mut self, rel: &str, start: f64, play: bool) -> bool {
+        self.lazy = None;
+        self.stream_job = None;
+        if crate::stream::is_online(rel) {
+            self.start_stream(rel, start, play);
+            return true;
+        }
         let path = self
             .s
             .music_dir
@@ -370,6 +452,15 @@ impl App {
     }
 
     pub fn toggle(&mut self) {
+        if let Some((rel, pos)) = self.lazy.take() {
+            self.load(&rel, pos, true);
+            return;
+        }
+        if let Some(j) = &mut self.stream_job {
+            // Hələ hazırlanır: hazır olanda oynasın / oynamasın
+            j.play = !j.play;
+            return;
+        }
         if self.engine.is_playing() {
             self.engine.pause();
         } else if self.current.is_some() && !self.engine.finished() && self.error.is_none() {
@@ -670,6 +761,234 @@ impl App {
         res
     }
 
+    // ------------------------------------------------------------ onlayn (YouTube) dinləmə
+
+    /// Saxlanılmış onlayn pleylistdən mahnı xəritəsini qurur.
+    fn rebuild_online(&mut self) {
+        self.online.clear();
+        if let Some(l) = &self.s.online {
+            for e in &l.entries {
+                let rel = format!("yt:{}", e.id);
+                let search = format!("{} {}", e.title, e.artist).to_lowercase();
+                self.online.insert(
+                    rel.clone(),
+                    Track {
+                        rel,
+                        title: e.title.clone(),
+                        artist: e.artist.clone(),
+                        album: String::new(),
+                        track_no: 0,
+                        secs: e.secs,
+                        mtime: 0,
+                        size: 0,
+                        has_art: true,
+                        search,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Onlayn pleylistin mahnıları sırası ilə.
+    pub fn online_rels(&self) -> Vec<String> {
+        self.s
+            .online
+            .as_ref()
+            .map(|l| l.entries.iter().map(|e| format!("yt:{}", e.id)).collect())
+            .unwrap_or_default()
+    }
+
+    /// YouTube pleylist (və ya video) linkini açır; `play` = hazır olanda dərhal oynat.
+    pub fn open_online(&mut self, url: &str, play: bool) {
+        if self.online_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.online_rx = Some(rx);
+        self.online_busy = Some(crate::i18n::t("Hazırlanır…", "Preparing…").into());
+        let url = url.to_string();
+        let ctx = self.art.ctx.clone();
+        std::thread::spawn(move || {
+            let c = ctx.clone();
+            let t2 = tx.clone();
+            let res = crate::stream::list(&url, &move |m| {
+                let _ = t2.send(OnlineMsg::Status(m.to_string()));
+                c.request_repaint();
+            });
+            let _ = tx.send(OnlineMsg::Done(res, play));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_online(&mut self) {
+        let Some(rx) = &self.online_rx else { return };
+        let msgs: Vec<OnlineMsg> = rx.try_iter().collect();
+        for m in msgs {
+            match m {
+                OnlineMsg::Status(s) => self.online_busy = Some(s),
+                OnlineMsg::Done(res, play) => {
+                    self.online_rx = None;
+                    self.online_busy = None;
+                    match res {
+                        Ok(list) => {
+                            let n = list.entries.len();
+                            self.s.online = Some(list);
+                            self.rebuild_online();
+                            self.mark_dirty();
+                            self.search.clear();
+                            self.go(View::Online);
+                            if play {
+                                let rels = self.online_rels();
+                                self.play_list(rels, 0);
+                            }
+                            self.notify(format!("{n} {}", crate::i18n::t("mahnı — onlayn", "songs — online")));
+                        }
+                        Err(e) => self.notify(format!("{}: {e}", crate::i18n::t("Açılmadı", "Couldn't open"))),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn online_loading(&self) -> bool {
+        self.online_rx.is_some()
+    }
+
+    /// Onlayn mahnı hazırlanır (link alınır / ilk hissə endirilir).
+    pub fn stream_loading(&self) -> bool {
+        self.stream_job.is_some()
+    }
+
+    fn cached_url(&self, id: &str) -> Option<String> {
+        self.url_cache
+            .get(id)
+            .filter(|(_, at)| at.elapsed() < URL_TTL)
+            .map(|(u, _)| u.clone())
+    }
+
+    fn start_stream(&mut self, rel: &str, start: f64, play: bool) {
+        self.engine.stop();
+        self.current = Some(rel.to_string());
+        self.error = None;
+        let Some(id) = crate::stream::video_id(rel).map(String::from) else { return };
+        let cached = self.cached_url(&id);
+        let (tx, rx) = channel();
+        self.stream_job = Some(StreamJob {
+            rel: rel.to_string(),
+            start,
+            play,
+            rx,
+        });
+        let ctx = self.art.ctx.clone();
+        let utx = self.url_tx.clone();
+        std::thread::spawn(move || {
+            let res = (|| {
+                // Keşdəki link köhnəlibsə (403), yenisini al
+                if let Some(u) = cached {
+                    if let Ok(s) = HttpStream::open(&u) {
+                        return Ok(s);
+                    }
+                }
+                let u = crate::stream::resolve(&id)?;
+                let _ = utx.send((id.clone(), Ok(u.clone())));
+                HttpStream::open(&u)
+            })();
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+        self.update_media();
+    }
+
+    fn poll_stream(&mut self) {
+        while let Ok((id, res)) = self.url_rx.try_recv() {
+            self.url_pending.remove(&id);
+            if let Ok(u) = res {
+                self.url_cache.insert(id, (u, Instant::now()));
+            }
+        }
+        let Some(j) = &self.stream_job else { return };
+        let Ok(res) = j.rx.try_recv() else { return };
+        let j = self.stream_job.take().unwrap();
+        if self.current.as_deref() != Some(j.rel.as_str()) {
+            return;
+        }
+        match res.and_then(|s| self.engine.load_stream(s, j.start, j.play)) {
+            Ok(()) => {
+                self.error = None;
+                self.prefetch_next();
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.notify(format!("{}: {e}", crate::i18n::t("Oxunmadı", "Can't play")));
+            }
+        }
+        self.update_media();
+    }
+
+    /// Növbəti onlayn mahnının linkini əvvəlcədən al (keçid gözləməsin).
+    fn prefetch_next(&mut self) {
+        let Some(rel) = self.s.queue.get(self.s.queue_pos + 1).cloned() else { return };
+        let Some(id) = crate::stream::video_id(&rel).map(String::from) else { return };
+        if self.cached_url(&id).is_some() || !self.url_pending.insert(id.clone()) {
+            return;
+        }
+        let tx = self.url_tx.clone();
+        std::thread::spawn(move || {
+            let r = crate::stream::resolve(&id);
+            let _ = tx.send((id, r));
+        });
+    }
+
+    /// Onlayn mahnını kitabxanaya yüklə (M4A).
+    pub fn download_online(&mut self, rels: &[String]) {
+        let dir = self.s.music_dir.clone();
+        for r in rels {
+            if let Some(id) = crate::stream::video_id(r) {
+                self.dl.add(&crate::stream::watch_url(id), false, &dir);
+            }
+        }
+        self.notify(crate::i18n::t("Yükləmə başladı", "Download started").into());
+    }
+
+    // ------------------------------------------------------------ qlobal qısayollar, mini pleyer
+
+    pub fn apply_hotkeys(&mut self) {
+        let on = self.s.hotkeys_on;
+        let list: Vec<_> = Action::ALL
+            .iter()
+            .map(|&a| (a, crate::hotkeys::binding_for(&self.s.hotkeys, a)))
+            .filter(|_| on)
+            .collect();
+        if let Some(h) = &mut self.hotkeys {
+            h.set(list);
+        }
+    }
+
+    pub fn do_action(&mut self, a: Action, ctx: &egui::Context) {
+        match a {
+            Action::Mini => self.toggle_mini(ctx),
+            Action::Toggle => self.toggle(),
+            Action::Next => self.next(false),
+            Action::Prev => self.prev(),
+            Action::VolUp => self.set_volume(self.s.volume + 0.05),
+            Action::VolDown => self.set_volume(self.s.volume - 0.05),
+            Action::Mute => self.toggle_mute(),
+            Action::Show => self.show_window(ctx),
+        }
+        ctx.request_repaint();
+    }
+
+    pub fn toggle_mini(&mut self, ctx: &egui::Context) {
+        self.mini = !self.mini;
+        self.mini_focused = false;
+        self.mini_opened = self.mini.then(Instant::now);
+        if self.mini && self.hidden {
+            // Əsas pəncərə gizlidirsə də kadr çəkilsin ki, mini pəncərə yaransın
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+        ctx.request_repaint();
+    }
+
     // ------------------------------------------------------------ köməkçilər
 
     pub fn notify(&mut self, s: String) {
@@ -683,7 +1002,12 @@ impl App {
     }
 
     pub fn save_now(&mut self) {
-        self.s.position = self.engine.position();
+        // Onlayn mahnı hələ başlamayıbsa, yadda saxlanan mövqe itməsin
+        self.s.position = match (&self.lazy, &self.stream_job) {
+            (Some((_, p)), _) => *p,
+            (_, Some(j)) => j.start,
+            _ => self.engine.position(),
+        };
         self.s.save();
         self.dirty = None;
     }
@@ -806,6 +1130,15 @@ impl App {
             }
         }
         self.poll_scan();
+        self.poll_online();
+        self.poll_stream();
+        let acts = self.hotkeys.as_mut().map(|h| h.poll()).unwrap_or_default();
+        for a in acts {
+            self.do_action(a, ctx);
+        }
+        if let Some(until) = self.hotkeys.as_ref().and_then(|h| h.pending_until()) {
+            ctx.request_repaint_after(until.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
+        }
         self.art.poll();
         while self.dl.finished.try_recv().is_ok() {
             self.scanning = false;
@@ -867,7 +1200,14 @@ impl App {
         }
 
         // Çalarkən saniyədə bir neçə dəfə yenilə; boş vaxt CPU işlətmə
-        if self.engine.is_playing() || self.scanning || self.dl.busy() || self.sleep.is_some() {
+        if self.engine.is_playing()
+            || self.scanning
+            || self.dl.busy()
+            || self.sleep.is_some()
+            || self.stream_job.is_some()
+            || self.online_rx.is_some()
+            || self.mini
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else {
             ctx.request_repaint_after(Duration::from_secs(2));
@@ -964,7 +1304,11 @@ impl Art {
         let c = ctx.clone();
         std::thread::spawn(move || {
             while let Ok((key, path, size)) = rx.recv() {
-                let img = library::read_art(&path).and_then(|b| decode(&b, size));
+                let bytes = match path.to_str().and_then(crate::stream::video_id) {
+                    Some(id) => crate::youtube::fetch_thumb(id),
+                    None => library::read_art(&path),
+                };
+                let img = bytes.and_then(|b| decode(&b, size));
                 if tx.send((key, img)).is_err() {
                     break;
                 }
@@ -1082,7 +1426,11 @@ impl Art {
             Some((r, tex)) if r == rel => tex.clone(),
             _ => {
                 self.big = Some((rel.to_string(), None));
-                let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let path = if crate::stream::is_online(rel) {
+                    PathBuf::from(rel)
+                } else {
+                    root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+                };
                 let _ = self.req.send((format!("big:{rel}"), path, BIG));
                 None
             }

@@ -1,7 +1,7 @@
 //! Saxlanılan məlumat: ayarlar, pleylistlər, sevimlilər, növbə. Hamısı bir JSON faylında.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -26,6 +26,25 @@ pub struct Playlist {
     pub tracks: Vec<String>,
 }
 
+/// YouTube pleylistindən bir mahnı (yükləmədən dinləmək üçün).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct OnlineEntry {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub secs: f64,
+}
+
+/// Son dinlənilən onlayn pleylist (açılanda bərpa olunur).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct OnlineList {
+    pub url: String,
+    pub title: String,
+    pub entries: Vec<OnlineEntry>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Saved {
@@ -47,6 +66,11 @@ pub struct Saved {
     pub show_queue: bool,
     /// Pəncərəni bağlayanda tray-ə düş (Windows/macOS)
     pub close_to_tray: bool,
+    /// Son onlayn (YouTube) pleylist
+    pub online: Option<OnlineList>,
+    /// Qlobal qısayollar: hərəkət → "Ctrl+M, L" kimi yazı ("" = söndürülüb, yoxdursa defolt)
+    pub hotkeys: BTreeMap<String, String>,
+    pub hotkeys_on: bool,
 }
 
 impl Default for Saved {
@@ -68,6 +92,9 @@ impl Default for Saved {
             position: 0.0,
             show_queue: true,
             close_to_tray: true,
+            online: None,
+            hotkeys: BTreeMap::new(),
+            hotkeys_on: true,
         }
     }
 }

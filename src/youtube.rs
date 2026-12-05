@@ -234,6 +234,9 @@ fn mb(n: u64) -> String {
 }
 
 pub fn ensure_tools(msg: &dyn Fn(&str)) -> Result<Tools, String> {
+    // Yükləyici və onlayn dinləmə eyni anda çağıra bilər — alətlər bir dəfə endirilsin
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tools_dir();
     let ytdlp = dir.join(exe("yt-dlp"));
     if !ytdlp.exists() {
@@ -299,6 +302,52 @@ fn hidden(c: &mut Command) -> &mut Command {
     c
 }
 
+/// yt-dlp əmri: konsolsuz, JS mühərriki (Deno) ilə.
+pub fn ytdlp(t: &Tools) -> Command {
+    let mut cmd = Command::new(&t.ytdlp);
+    hidden(&mut cmd);
+    if let Some(d) = &t.deno {
+        cmd.arg("--js-runtimes").arg(format!("deno:{}", d.display()));
+    }
+    cmd
+}
+
+const TITLE_JUNK: [&str; 9] = [
+    "(Official Video)",
+    "(Official Music Video)",
+    "(Official Audio)",
+    "[Official Video]",
+    "(Lyrics)",
+    "(Audio)",
+    "(Lyric Video)",
+    "[Official Audio]",
+    "(Official Lyric Video)",
+];
+
+fn strip_junk(title: &str) -> String {
+    let mut t = title.to_string();
+    for j in TITLE_JUNK {
+        t = t.replace(j, "");
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Video başlığı + kanal → (mahnının adı, ifaçı). "İfaçı - Ad" başlıqları ayrılır.
+pub fn nice_title(raw: &str, channel: Option<&str>) -> (String, String) {
+    let mut artist = channel.map(clean_artist).unwrap_or_default();
+    let mut title = raw.to_string();
+    if let Some((a, b)) = raw.split_once(" - ") {
+        artist = a.trim().to_string();
+        title = b.trim().to_string();
+    }
+    (strip_junk(&title), artist)
+}
+
+/// YouTube miniatürü (onlayn mahnıların üz qabığı üçün).
+pub fn fetch_thumb(id: &str) -> Option<Vec<u8>> {
+    fetch(&format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"), &|_, _| {}).ok()
+}
+
 // ------------------------------------------------------------------ yükləmə
 
 enum Ev {
@@ -329,11 +378,7 @@ fn download(
     dir: &Path,
     ev: &mut dyn FnMut(Ev),
 ) -> Result<(usize, usize), String> {
-    let mut cmd = Command::new(&t.ytdlp);
-    if let Some(d) = &t.deno {
-        cmd.arg("--js-runtimes")
-            .arg(format!("deno:{}", d.display()));
-    }
+    let mut cmd = ytdlp(t);
     cmd.args([
         "-f",
         "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
@@ -477,20 +522,7 @@ fn tag(path: &Path, info: &Info) -> Result<(), String> {
         }
     }
     // "(Official Video)" kimi əlavələri sil
-    for junk in [
-        "(Official Video)",
-        "(Official Music Video)",
-        "(Official Audio)",
-        "[Official Video]",
-        "(Lyrics)",
-        "(Audio)",
-        "(Lyric Video)",
-        "[Official Audio]",
-        "(Official Lyric Video)",
-    ] {
-        title = title.replace(junk, "");
-    }
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = strip_junk(&title);
     if !title.is_empty() {
         tag.set_title(title);
     }

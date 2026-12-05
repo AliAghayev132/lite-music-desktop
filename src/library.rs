@@ -31,6 +31,10 @@ pub struct Track {
 
 impl Track {
     pub fn path(&self, root: &Path) -> PathBuf {
+        // Onlayn mahnı: faylı yoxdur, "yt:ID" şəkil yükləyicisinə miniatür üçün ötürülür
+        if crate::stream::is_online(&self.rel) {
+            return PathBuf::from(&self.rel);
+        }
         root.join(self.rel.replace('/', std::path::MAIN_SEPARATOR_STR))
     }
     /// Qovluq (nisbi); kökdəki fayllar üçün "".

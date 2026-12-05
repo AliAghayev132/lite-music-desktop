@@ -22,6 +22,7 @@ ureq = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 fastrand = "2"
 memmap2 = "0.9"
+global-hotkey = "0.11"
 souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 
 [profile.release]
