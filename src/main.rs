@@ -18,7 +18,7 @@ mod youtube;
 
 fn main() -> eframe::Result {
     // Artıq açıqdırsa, o pəncərəni önə çıxar və çıx
-    if !instance::acquire() {
+    if !memory::memtest() && !instance::acquire() {
         return Ok(());
     }
     memory::start_logger();

@@ -90,6 +90,15 @@ pub fn stats() -> Option<(usize, usize, usize)> {
     Some((kb("VmRSS:")?, kb("RssAnon:")?, kb("VmHWM:")?))
 }
 
+/// Sınaq rejimi: exe adında "memtest" var.
+pub fn memtest() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
+        .map(|s| s.contains("memtest"))
+        .unwrap_or(false)
+}
+
 /// Exe adında "memtest" varsa, exe-nin yanına hər 5 saniyədən bir yaddaş ölçüsünü yazır.
 pub fn start_logger() {
     let Ok(exe) = std::env::current_exe() else { return };
