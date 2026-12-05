@@ -94,7 +94,6 @@ pub struct App {
     pub hidden: bool,
     /// Gizlətmə gözləyir: əvvəl şəkillər buraxılır, bir kadr sonra pəncərə gizlənir.
     hide_in: u8,
-    started: Instant,
     /// Gizləndikdən sonra yaddaşı OS-a qaytarma vaxtı.
     trim_at: Option<Instant>,
 }
@@ -141,7 +140,6 @@ impl App {
             quitting: false,
             hidden: false,
             hide_in: 0,
-            started: Instant::now(),
             trim_at: None,
             s,
         };
@@ -745,18 +743,6 @@ impl App {
 
     /// Pəncərə bağlananda: tray varsa ora düş (musiqi davam edir), yoxsa çıx.
     fn handle_close(&mut self, ctx: &egui::Context) {
-        // Sınaq rejimi: 45 s sonra tray-ə düş, 90 s sonra çıx.
-        if crate::memory::memtest() {
-            let up = self.started.elapsed().as_secs();
-            if up >= 90 {
-                std::process::exit(0);
-            }
-            if up >= 45 && !self.hidden && self.hide_in == 0 {
-                self.art.release();
-                self.hide_in = 2;
-            }
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }

@@ -36,11 +36,6 @@ tray-icon = "0.28.0"
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 
-[features]
-# Sınaq: wgpu (DirectX 12/Vulkan/Metal) renderini də daxil et; exe adında "wgpu" varsa o işlədilir.
-default = ["wgpu"]
-wgpu = ["eframe/wgpu"]
-
 [build-dependencies]
 winresource = "0.1"
 

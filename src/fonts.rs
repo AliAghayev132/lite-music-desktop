@@ -77,13 +77,6 @@ fn candidates() -> (
 
 /// Faylı yaddaşa map edir (kopyalamadan). Map alınmasa, adi oxumaya düşür.
 fn map(path: &str) -> Option<FontData> {
-    // Sınaq: exe adında "oldfonts" varsa köhnə üsul (tam oxu) — müqayisə üçün.
-    if std::env::current_exe()
-        .map(|e| e.to_string_lossy().to_lowercase().contains("oldfonts"))
-        .unwrap_or(false)
-    {
-        return Some(FontData::from_owned(std::fs::read(path).ok()?));
-    }
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: sistem şriftləri proqram işləyərkən dəyişdirilmir; Windows map olunmuş faylı kilidləyir.
     let blob: Blob = match unsafe { memmap2::Mmap::map(&file) } {
