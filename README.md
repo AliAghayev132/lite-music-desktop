@@ -19,6 +19,9 @@ Faylları pəncərəyə sürüşdürüb buraxanda da həmin qovluğa köçürül
 - 10 zolaqlı ekvalayzer + hazır rejimlər (Bas, Vokal, Rok, Pop…)
 - Yuxu taymeri (dəqiqə ilə və ya "bu mahnı bitəndə")
 - **YouTube linkindən yükləmə** — orijinal keyfiyyətdə M4A, ad/ifaçı/üz qabığı avtomatik yazılır; pleylist linkləri də
+- **YouTube pleylistini yükləmədən dinləmə** (Onlayn bölməsi) — son dinlədiyin pleylist yadda qalır
+- **Mini pleyer** — istənilən proqramın üstündə, ekranın yuxarı ortasında (defolt: Ctrl+M, sonra L)
+- **Qlobal qısayollar** — proqram fokusda olmasa da: oynat/pauza, növbəti/əvvəlki, səs; Ayarlarda dəyişdirilir (Windows, macOS, Linux/X11)
 - Klaviatura media düymələri və OS-un "indi oxunur" paneli (Windows, macOS, Linux/MPRIS)
 - Mahnı məlumatlarını redaktə: ad, ifaçı, albom, nömrə, üz qabığı (sağ klik → Məlumatları redaktə et)
 - Pəncərəni bağlayanda musiqi arxa planda çalmağa davam edir — sağ aşağıdakı ikondan (tray) açılır və ya tam bağlanır (Windows, macOS)
