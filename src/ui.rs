@@ -3120,7 +3120,7 @@ fn mini_window(ctx: &egui::Context, app: &mut App) {
     if !app.mini {
         return;
     }
-    const W: f32 = 400.0;
+    const W: f32 = 440.0;
     let h = if app.mini_list { 400.0 } else { 112.0 };
     let mut b = egui::ViewportBuilder::default()
         .with_title("Lite Music — mini")
@@ -3233,7 +3233,9 @@ fn mini_ui(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(tl).layout(Layout::left_to_right(Align::Center)));
     sui.spacing_mut().item_spacing.x = 6.0;
     sui.label(RichText::new(if app.stream_loading() { "…".into() } else { fmt_time(pos) }).size(11.0).color(TEXT2));
-    let bw = (tl.width() - 90.0).max(60.0);
+    // sağda səs: ikon (səssiz) + zolaq
+    const VOL_W: f32 = 76.0;
+    let bw = (tl.width() - 90.0 - VOL_W - 34.0).max(60.0);
     let frac = if dur > 0.0 { (pos / dur) as f32 } else { 0.0 };
     if let Some(v) = bar(&mut sui, "mini-seek", frac, bw, false) {
         if dur > 0.0 {
@@ -3241,6 +3243,43 @@ fn mini_ui(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
         }
     }
     sui.label(RichText::new(fmt_time(dur)).size(11.0).color(TEXT2));
+    sui.add_space(4.0);
+    let vol = if app.s.muted { 0.0 } else { app.s.volume };
+    let (vr, vresp) = sui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    icons::image(if vol <= 0.001 { icons::MUTE } else { icons::VOLUME }, 16.0, TEXT2)
+        .paint_at(&sui, Rect::from_center_size(vr.center(), Vec2::splat(16.0)));
+    if vresp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("{} {}%", t("Səs", "Volume"), (vol * 100.0).round()))
+        .clicked()
+    {
+        app.toggle_mute();
+    }
+    if let Some(v) = bar(&mut sui, "mini-vol", vol, VOL_W, true) {
+        app.set_volume(v);
+    }
+    // Təkər və ↑/↓ ilə də səs (siyahı açıq olanda təkər siyahını sürüşdürür)
+    let (wheel, up, down) = ctx.input(|i| {
+        let wheel: f32 = i
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                _ => None,
+            })
+            .sum();
+        (wheel, i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown))
+    });
+    let over_list = app.mini_list
+        && ctx
+            .pointer_hover_pos()
+            .map(|p| p.y > tl.bottom() + 8.0)
+            .unwrap_or(false);
+    let step = if up { 0.05 } else if down { -0.05 } else if !over_list && wheel != 0.0 { wheel.signum() * 0.05 } else { 0.0 };
+    if step != 0.0 {
+        let base = if app.s.muted { 0.0 } else { app.s.volume };
+        app.set_volume((base + step).clamp(0.0, 1.0));
+    }
 
     // kiçik növbə siyahısı
     if app.mini_list {
