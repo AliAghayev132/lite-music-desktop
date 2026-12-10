@@ -47,6 +47,8 @@ enum Act {
     Edit(String),
     /// Onlayn mahnıları kitabxanaya yüklə
     Download(Vec<String>),
+    ExportM3u(usize),
+    RemoveRadio(String),
 }
 
 // ------------------------------------------------------------ qruplaşdırma (keşlənir)
@@ -373,6 +375,21 @@ fn track_menu(
 ) {
     ui.set_min_width(220.0);
     let one = rels.len() == 1;
+    if !rels.is_empty() && rels.iter().all(|r| crate::stream::is_radio(r)) {
+        if ui.button(t("Oynat", "Play")).clicked() {
+            acts.push(Act::Play(rels.to_vec(), 0));
+            ui.close();
+        }
+        if rels.len() == 1 {
+            if let Some(u) = crate::stream::radio_url(&rels[0]) {
+                if ui.button(RichText::new(t("Stansiyanı sil", "Remove station")).color(DANGER)).clicked() {
+                    acts.push(Act::RemoveRadio(u.to_string()));
+                    ui.close();
+                }
+            }
+        }
+        return;
+    }
     if !rels.is_empty() && rels.iter().all(|r| crate::stream::is_online(r)) {
         online_menu(ui, rels, acts);
         return;
@@ -676,6 +693,17 @@ fn apply(app: &mut App, a: Act) {
         Act::Modal(m) => app.modal = Some(m),
         Act::Edit(r) => app.begin_edit(&r),
         Act::Download(r) => app.download_online(&r),
+        Act::ExportM3u(i) => {
+            let name = app.s.playlists.get(i).map(|p| p.name.clone()).unwrap_or_default();
+            if let Some(f) = rfd::FileDialog::new()
+                .add_filter("M3U", &["m3u8"])
+                .set_file_name(format!("{name}.m3u8"))
+                .save_file()
+            {
+                app.export_m3u(i, &f);
+            }
+        }
+        Act::RemoveRadio(u) => app.remove_radio(&u),
     }
 }
 
@@ -815,7 +843,7 @@ fn nav(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     let v = app.view.clone();
     let n = app.tracks.len();
     let g = groups(app);
-    let items: [(Icon, &str, View, Option<String>); 6] = [
+    let items: [(Icon, &str, View, Option<String>); 7] = [
         (
             icons::NOTE,
             t("Mahnılar", "Songs"),
@@ -847,6 +875,12 @@ fn nav(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
             Some(app.s.favorites.len().to_string()),
         ),
         (
+            icons::CHART,
+            t("Ağıllı siyahılar", "Smart lists"),
+            View::Smart(0),
+            None,
+        ),
+        (
             icons::ONLINE,
             t("Onlayn", "Online"),
             View::Online,
@@ -860,6 +894,7 @@ fn nav(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 (View::Album(_), View::Albums)
                     | (View::Artist(_), View::Artists)
                     | (View::Folder(_), View::Folders)
+                    | (View::Smart(_), View::Smart(_))
             );
         if nav_item(ui, icon, label, sel, extra).clicked() {
             acts.push(Act::Go(view));
@@ -880,6 +915,16 @@ fn nav(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
             .clicked()
             {
                 acts.push(Act::NewPlaylist(vec![]));
+            }
+            if icon_btn(ui, icons::FOLDER, 14.0, TEXT2, t("M3U pleylisti idxal et", "Import an M3U playlist"))
+                .clicked()
+            {
+                if let Some(f) = rfd::FileDialog::new()
+                    .add_filter("M3U", &["m3u", "m3u8"])
+                    .pick_file()
+                {
+                    app.import_m3u(&f);
+                }
             }
         });
     });
@@ -911,6 +956,10 @@ fn nav(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                     acts.push(Act::Go(View::Playlist(i)));
                 }
                 r.context_menu(|ui| {
+                    if ui.button(t("M3U kimi ixrac et", "Export as M3U")).clicked() {
+                        acts.push(Act::ExportM3u(i));
+                        ui.close();
+                    }
                     if ui.button(t("Adını dəyiş", "Rename")).clicked() {
                         acts.push(Act::Modal(Modal::Rename {
                             idx: i,
@@ -1051,7 +1100,7 @@ fn empty(ui: &mut Ui, text: &str) {
 
 fn main_view(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     if app.tracks.is_empty()
-        && !matches!(app.view, View::Playlist(_) | View::NowPlaying | View::Online)
+        && !matches!(app.view, View::Playlist(_) | View::NowPlaying | View::Online | View::Smart(_))
     {
         return welcome(ui, app, acts);
     }
@@ -1280,6 +1329,9 @@ fn main_view(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                         name: pl.name.clone(),
                     }));
                 }
+                if button(ui, t("M3U ixrac", "Export M3U"), false).clicked() {
+                    acts.push(Act::ExportM3u(p));
+                }
                 if button(ui, t("Sil", "Delete"), false).clicked() {
                     acts.push(Act::Modal(Modal::DeletePlaylist(p)));
                 }
@@ -1303,12 +1355,151 @@ fn main_view(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
         }
         View::NowPlaying => now_playing(ui, app, acts),
         View::Online => online_view(ui, app, &q, acts),
+        View::Smart(k) => smart_view(ui, app, k, &q, acts),
     }
 }
 
 // ------------------------------------------------------------ onlayn (YouTube) pleylist
 
+fn online_tabs(ui: &mut Ui, app: &mut App) {
+    ui.horizontal(|ui| {
+        if chip(ui, "YouTube", app.online_tab == 0).clicked() {
+            app.online_tab = 0;
+        }
+        if chip(ui, t("Radio", "Radio"), app.online_tab == 1).clicked() {
+            app.online_tab = 1;
+        }
+    });
+    ui.add_space(8.0);
+}
+
+/// İnternet radiosu: stansiyalar siyahısı və yeni stansiya formu.
+fn radio_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
+    let all = app.radio_rels();
+    let sub = format!("{} {}", all.len(), t("stansiya · canlı yayım", "stations · live"));
+    header(ui, app, t("İnternet radiosu", "Internet radio"), &sub, false, acts);
+    online_tabs(ui, app);
+    let mut add = false;
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.radio_form.0)
+                .background_color(SURFACE2)
+                .hint_text(t("Ad", "Name"))
+                .desired_width(170.0)
+                .margin(Margin::symmetric(10, 10)),
+        );
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut app.radio_form.1)
+                .background_color(SURFACE2)
+                .hint_text(t("Axın linki (http…, .pls, .m3u)", "Stream link (http…, .pls, .m3u)"))
+                .desired_width((ui.available_width() - 130.0).max(160.0))
+                .margin(Margin::symmetric(10, 10)),
+        );
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            add = true;
+        }
+        if button(ui, t("Əlavə et", "Add"), true).clicked() {
+            add = true;
+        }
+    });
+    if add {
+        let (n, u) = app.radio_form.clone();
+        if u.trim().starts_with("http") {
+            app.add_radio(&n, &u);
+            app.radio_form = (String::new(), String::new());
+        } else {
+            app.notify(t("Link http ilə başlamalıdır", "The link must start with http").into());
+        }
+    }
+    ui.add_space(10.0);
+    let rels: Vec<String> = all
+        .iter()
+        .filter(|r| app.track(r).map(|t| matches(t, q)).unwrap_or(false))
+        .cloned()
+        .collect();
+    if rels.is_empty() {
+        return empty(ui, t("Stansiya yoxdur — yuxarıdan əlavə et", "No stations — add one above"));
+    }
+    let playing = app.engine.is_playing();
+    let current = app.current.clone();
+    let root = app.s.music_dir.clone();
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (k, rel) in rels.iter().enumerate() {
+            let Some(tr) = app.track(rel).cloned() else { continue };
+            let is_cur = current.as_deref() == Some(rel.as_str());
+            let resp = track_row(ui, &mut app.art, &root, &tr, is_cur, playing, false, Some(k + 1));
+            let more = resp.hovered()
+                && ui.input(|inp| {
+                    inp.pointer
+                        .interact_pos()
+                        .map(|p| p.x > resp.rect.right() - 48.0)
+                        .unwrap_or(false)
+                });
+            if resp.double_clicked() || (resp.clicked() && !more) {
+                acts.push(Act::Play(vec![rel.clone()], 0));
+            }
+            menu_popup(&resp, more && resp.clicked())
+                .show(|ui| track_menu(ui, app, std::slice::from_ref(rel), None, acts));
+        }
+    });
+}
+
+// ------------------------------------------------------------ ağıllı siyahılar
+
+fn smart_view(ui: &mut Ui, app: &mut App, k: u8, q: &str, acts: &mut Vec<Act>) {
+    let plays = |app: &App, i: usize| app.s.plays.get(&app.tracks[i].rel).copied().unwrap_or(0);
+    let mut idx: Vec<usize> = (0..app.tracks.len())
+        .filter(|&i| matches(&app.tracks[i], q))
+        .collect();
+    match k {
+        0 => {
+            idx.retain(|&i| plays(app, i) > 0);
+            idx.sort_by_key(|&i| std::cmp::Reverse(plays(app, i)));
+            idx.truncate(100);
+        }
+        1 => {
+            idx.sort_by_key(|&i| std::cmp::Reverse(app.tracks[i].added));
+            idx.truncate(100);
+        }
+        _ => idx.retain(|&i| plays(app, i) == 0),
+    }
+    let sub = format!("{} {}", idx.len(), t("mahnı", "songs"));
+    header(ui, app, t("Ağıllı siyahılar", "Smart lists"), &sub, false, acts);
+    ui.horizontal(|ui| {
+        for (n, label) in [
+            t("Ən çox dinlənən", "Most played"),
+            t("Son əlavə olunan", "Recently added"),
+            t("Heç dinlənməyən", "Never played"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if chip(ui, label, k == n as u8).clicked() {
+                app.view = View::Smart(n as u8);
+            }
+        }
+    });
+    ui.add_space(8.0);
+    if idx.is_empty() {
+        return empty(
+            ui,
+            if k == 0 {
+                t("Hələ heç nə dinlənməyib", "Nothing played yet")
+            } else {
+                t("Mahnı yoxdur", "No songs")
+            },
+        );
+    }
+    let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
+    play_buttons(ui, &rels, acts);
+    track_list(ui, app, &idx, false, None, acts);
+}
+
 fn online_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
+    if app.online_tab == 1 {
+        return radio_view(ui, app, q, acts);
+    }
     let all = app.online_rels();
     let rels: Vec<String> = all
         .iter()
@@ -1328,6 +1519,7 @@ fn online_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
         format!("{} {} · {} · {}", all.len(), t("mahnı", "songs"), fmt_time(secs), t("yüklənmir, birbaşa çalınır", "streamed, not downloaded"))
     };
     header(ui, app, &title, &sub, false, acts);
+    online_tabs(ui, app);
 
     // link sahəsi
     let mut go = false;
@@ -1747,15 +1939,20 @@ fn now_playing(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     let Some(tr) = app.track(&rel).cloned() else {
         return;
     };
-    let side = (ui.available_height() - 150.0)
-        .min(ui.available_width() - 40.0)
-        .clamp(160.0, 460.0);
+    let lyrics = if app.s.show_lyrics { app.lyrics_for(&rel) } else { None };
+    // Sözlər varsa və yer çatırsa: solda üz qabığı, sağda sözlər
+    let wide = lyrics.is_some() && ui.available_width() > 760.0;
+    let avail = ui.available_size();
+    let col_w = if wide { (avail.x * 0.46).min(520.0) } else { avail.x };
+    let side = (avail.y - if lyrics.is_some() && !wide { 330.0 } else { 150.0 })
+        .min(col_w - 40.0)
+        .clamp(140.0, 460.0);
     ui.add_space(10.0);
-    ui.vertical_centered(|ui| {
+    let info = |ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>| {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
         let root = app.s.music_dir.clone();
         let big = app.art.big(&root, &rel);
-        cover(ui, r, big.as_ref(), icons::NOTE);
+        cover(ui, r, big.as_ref(), if crate::stream::is_radio(&rel) { icons::RADIO } else { icons::NOTE });
         ui.add_space(18.0);
         ui.add(egui::Label::new(bold(&tr.title, 26.0)).truncate());
         ui.label(
@@ -1776,7 +1973,67 @@ fn now_playing(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 acts.push(Act::Go(View::Album(tr.album_key())));
             }
         }
-    });
+    };
+    if wide {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(col_w, avail.y - 20.0), Layout::top_down(Align::Center), |ui| {
+                info(ui, app, acts)
+            });
+            ui.add_space(20.0);
+            ui.vertical(|ui| lyrics_panel(ui, app, lyrics.as_deref().unwrap()));
+        });
+    } else {
+        ui.vertical_centered(|ui| info(ui, app, acts));
+        if let Some(l) = &lyrics {
+            ui.add_space(14.0);
+            lyrics_panel(ui, app, l);
+        }
+    }
+}
+
+/// Sözlər: sinxrondursa oxunan sətir sarı və ortada; sətrə klik — həmin yerə keç.
+fn lyrics_panel(ui: &mut Ui, app: &mut App, l: &crate::lyrics::Lyrics) {
+    let pos = app.engine.position();
+    let cur = l.current(pos);
+    let key = ui.scope_id().with("lyr-last");
+    let last: Option<usize> = ui.ctx().memory(|m| m.data.get_temp(key)).flatten();
+    let changed = last != cur;
+    if changed {
+        ui.ctx().memory_mut(|m| m.data.insert_temp(key, cur));
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("lyrics")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(8.0);
+            for (i, (time, line)) in l.lines.iter().enumerate() {
+                let active = Some(i) == cur;
+                let text = if line.is_empty() { " ".to_string() } else { line.clone() };
+                let rt = if active {
+                    RichText::new(text).size(19.0).color(ACCENT).strong()
+                } else if l.synced {
+                    RichText::new(text).size(17.0).color(TEXT2)
+                } else {
+                    RichText::new(text).size(16.0).color(TEXT)
+                };
+                let mut lbl = egui::Label::new(rt).wrap();
+                if time.is_some() {
+                    lbl = lbl.sense(Sense::click());
+                }
+                let r = ui.add(lbl);
+                let rect = r.rect;
+                if let Some(t) = time {
+                    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        app.engine.seek(*t);
+                    }
+                }
+                if active && changed {
+                    ui.scroll_to_rect(rect, Some(Align::Center));
+                }
+                ui.add_space(6.0);
+            }
+            ui.add_space(40.0);
+        });
 }
 
 // ------------------------------------------------------------ növbə
@@ -2028,7 +2285,7 @@ fn player_bar(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 egui::pos2(tx + tw + 22.0, full.center().y),
                 Vec2::splat(32.0),
             );
-            let online = crate::stream::is_online(&tr.rel);
+            let online = crate::stream::is_online(&tr.rel) || crate::stream::is_radio(&tr.rel);
             let fav = app.is_fav(&tr.rel);
             let r = ui
                 .interact(hr, ui.scope_id().with("fav"), Sense::click())
@@ -2139,7 +2396,7 @@ fn player_bar(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
         ui.add_sized(
             [44.0, 18.0],
             egui::Label::new(
-                RichText::new(if app.stream_loading() { "…".to_string() } else { fmt_time(pos) })
+                RichText::new(if app.stream_loading() { "…".to_string() } else if is_radio_cur(app) { t("CANLI", "LIVE").to_string() } else { fmt_time(pos) })
                     .size(12.0)
                     .color(TEXT2),
             ),
@@ -2929,6 +3186,8 @@ fn settings_body(ui: &mut Ui, app: &mut App) {
         });
         ui.add_space(18.0);
     }
+    sound_settings(ui, app);
+    ui.add_space(18.0);
     hotkey_settings(ui, app);
     ui.add_space(18.0);
     section(ui, t("Proqramın içində", "Inside the app"));
@@ -2960,6 +3219,103 @@ fn settings_body(ui: &mut Ui, app: &mut App) {
         .color(TEXT2)
         .size(12.0),
     );
+}
+
+/// Səs: normallaşdırma, fasiləsiz keçid, sözlər, çıxış cihazı.
+fn sound_settings(ui: &mut Ui, app: &mut App) {
+    section(ui, t("Səs", "Sound"));
+    ui.add_space(4.0);
+    let row = |ui: &mut Ui, label: &str, hint: &str, val: bool| -> Option<bool> {
+        let mut out = None;
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(230.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_size(egui::vec2(230.0, 30.0));
+                ui.label(RichText::new(label).size(13.5)).on_hover_text(hint);
+            });
+            if chip(ui, t("Açıq", "On"), val).clicked() {
+                out = Some(true);
+            }
+            if chip(ui, t("Bağlı", "Off"), !val).clicked() {
+                out = Some(false);
+            }
+        });
+        out
+    };
+    if let Some(v) = row(
+        ui,
+        t("Səs normallaşdırma", "Volume normalization"),
+        t("Bütün mahnılar eyni səs səviyyəsində çalınır", "All songs play at the same loudness"),
+        app.s.normalize,
+    ) {
+        app.s.normalize = v;
+        app.apply_gain();
+        app.mark_dirty();
+    }
+    if let Some(v) = row(
+        ui,
+        t("Fasiləsiz keçid", "Gapless playback"),
+        t("Mahnılar arasında boşluq olmur (albomlar üçün)", "No silence between songs (for albums)"),
+        app.s.gapless,
+    ) {
+        app.s.gapless = v;
+        app.mark_dirty();
+    }
+    if let Some(v) = row(
+        ui,
+        t("Sözləri göstər", "Show lyrics"),
+        t("Mahnının yanındakı .lrc faylı və ya fayldakı sözlər", "From a .lrc file next to the song or embedded lyrics"),
+        app.s.show_lyrics,
+    ) {
+        app.s.show_lyrics = v;
+        app.mark_dirty();
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(230.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_size(egui::vec2(230.0, 30.0));
+            ui.label(RichText::new(t("Səs çıxışı", "Output device")).size(13.5));
+        });
+        let cur = app
+            .s
+            .output_device
+            .clone()
+            .unwrap_or_else(|| t("Sistemin defoltu", "System default").to_string());
+        let mut pick: Option<Option<String>> = None;
+        let r = egui::ComboBox::from_id_salt("out-dev")
+            .width(250.0)
+            .selected_text(elide_str(&cur, 34))
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(app.s.output_device.is_none(), t("Sistemin defoltu", "System default"))
+                    .clicked()
+                {
+                    pick = Some(None);
+                }
+                for d in app.devices.clone() {
+                    if ui
+                        .selectable_label(app.s.output_device.as_deref() == Some(d.as_str()), &d)
+                        .clicked()
+                    {
+                        pick = Some(Some(d));
+                    }
+                }
+            });
+        // Siyahını yalnız açılanda oxu (cihaz axtarışı bahalıdır)
+        if r.response.clicked() || app.devices.is_empty() {
+            app.refresh_devices();
+        }
+        if let Some(p) = pick {
+            app.set_output(p);
+        }
+    });
+}
+
+fn elide_str(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n - 1).collect::<String>())
+    }
 }
 
 /// Qlobal qısayollar: hər hərəkət üçün düymə yazmaq, silmək, defolta qaytarmaq.
@@ -3116,6 +3472,10 @@ fn hotkey_settings(ui: &mut Ui, app: &mut App) {
 // ------------------------------------------------------------ mini pleyer
 
 /// Hər proqramın üstündə, ekranın yuxarı ortasında kiçik pleyer (qlobal qısayol ilə açılır).
+fn is_radio_cur(app: &App) -> bool {
+    app.current.as_deref().map(crate::stream::is_radio).unwrap_or(false)
+}
+
 fn mini_window(ctx: &egui::Context, app: &mut App) {
     if !app.mini {
         return;
@@ -3232,7 +3592,7 @@ fn mini_ui(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     let tl = Rect::from_min_size(egui::pos2(top.left(), sy), egui::vec2(top.width(), 16.0));
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(tl).layout(Layout::left_to_right(Align::Center)));
     sui.spacing_mut().item_spacing.x = 6.0;
-    sui.label(RichText::new(if app.stream_loading() { "…".into() } else { fmt_time(pos) }).size(11.0).color(TEXT2));
+    sui.label(RichText::new(if app.stream_loading() { "…".into() } else if is_radio_cur(app) { t("CANLI", "LIVE").to_string() } else { fmt_time(pos) }).size(11.0).color(TEXT2));
     // sağda səs: ikon (səssiz) + zolaq
     const VOL_W: f32 = 76.0;
     let bw = (tl.width() - 90.0 - VOL_W - 34.0).max(60.0);

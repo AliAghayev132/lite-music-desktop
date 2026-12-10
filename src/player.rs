@@ -15,6 +15,27 @@ pub struct Engine {
     pub eq: Arc<EqShared>,
     loaded: bool,
     volume: f32,
+    /// Səs normallaşdırma əmsalı (1.0 = dəyişiklik yoxdur)
+    gain: f32,
+    /// Seçilmiş səs çıxışı (None = sistemin defoltu)
+    device: Option<String>,
+    /// Fasiləsiz keçid: növbəti mahnı artıq oyunçunun növbəsindədir
+    preloaded: bool,
+}
+
+/// Sistemdəki səs çıxışlarının adları.
+pub fn output_devices() -> Vec<String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    let host = rodio::cpal::default_host();
+    let mut v: Vec<String> = host
+        .output_devices()
+        .map(|it| {
+            it.filter_map(|d| d.description().ok().map(|x| x.name().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.dedup();
+    v
 }
 
 impl Engine {
@@ -25,18 +46,49 @@ impl Engine {
             eq,
             loaded: false,
             volume,
+            gain: 1.0,
+            device: None,
+            preloaded: false,
         }
+    }
+
+    /// Səs çıxışını dəyiş (None = defolt). Çalan mahnı yenidən yüklənməlidir.
+    pub fn set_device(&mut self, name: Option<String>) {
+        if self.device != name {
+            self.device = name;
+            self.player = None;
+            self.sink = None;
+            self.loaded = false;
+            self.preloaded = false;
+        }
+    }
+
+    fn open_sink(&self) -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
+        use rodio::cpal::traits::{DeviceTrait, HostTrait};
+        if let Some(name) = &self.device {
+            let host = rodio::cpal::default_host();
+            let dev = host.output_devices().ok().and_then(|mut it| {
+                it.find(|d| d.description().map(|x| x.name() == name).unwrap_or(false))
+            });
+            // Cihaz çıxarılıbsa (qulaqlıq) defolta düş
+            if let Some(d) = dev {
+                if let Ok(s) = DeviceSinkBuilder::from_device(d).and_then(|b| b.open_stream()) {
+                    return Ok(s);
+                }
+            }
+        }
+        DeviceSinkBuilder::open_default_sink()
     }
 
     /// Səs cihazını lazım olanda açır (proqram səssiz açılsın, cihaz yoxdursa çökməsin).
     fn ensure(&mut self) -> Result<&Player, String> {
         if self.player.is_none() {
-            let mut sink = DeviceSinkBuilder::open_default_sink().map_err(|e| {
+            let mut sink = self.open_sink().map_err(|e| {
                 format!("{} ({e})", crate::i18n::t("Səs cihazı açılmadı — qulaqlıq/dinamik qoşuludur?", "Couldn't open the audio device — are speakers/headphones connected?"))
             })?;
             sink.log_on_drop(false);
             let p = Player::connect_new(sink.mixer());
-            p.set_volume(self.volume);
+            p.set_volume(self.volume * self.gain);
             self.sink = Some(sink);
             self.player = Some(p);
         }
@@ -44,17 +96,45 @@ impl Engine {
     }
 
     pub fn load(&mut self, path: &Path, start: f64, play: bool) -> Result<(), String> {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut b = DecoderBuilder::new()
-            .with_data(BufReader::new(file))
-            .with_byte_len(len)
-            .with_seekable(true);
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            b = b.with_hint(&ext.to_ascii_lowercase());
+        let dec = open_file(path)?;
+        self.start(dec, start, play)
+    }
+
+    /// Fasiləsiz keçid: növbəti faylı cari mahnının arxasına əlavə et.
+    pub fn preload(&mut self, path: &Path) -> Result<(), String> {
+        if !self.loaded || self.preloaded {
+            return Ok(());
+        }
+        let dec = open_file(path)?;
+        let eq = self.eq.clone();
+        if let Some(p) = &self.player {
+            p.append(Equalizer::new(dec, eq));
+            self.preloaded = true;
+        }
+        Ok(())
+    }
+
+    /// Əvvəlcədən yüklənmiş mahnıya keçildimi? (bir dəfə true qaytarır)
+    pub fn take_advanced(&mut self) -> bool {
+        if self.preloaded && self.player.as_ref().map(|p| p.len() == 1).unwrap_or(false) {
+            self.preloaded = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn is_preloaded(&self) -> bool {
+        self.preloaded
+    }
+
+    /// İnternet radiosu: sonu olmayan axın (geri/irəli çəkmək olmur).
+    pub fn load_radio(&mut self, s: crate::stream::RadioStream, hint: Option<&str>) -> Result<(), String> {
+        let mut b = DecoderBuilder::new().with_data(s).with_seekable(false);
+        if let Some(h) = hint {
+            b = b.with_hint(h);
         }
         let dec = b.build().map_err(|e| e.to_string())?;
-        self.start(dec, start, play)
+        self.start(dec, 0.0, true)
     }
 
     /// Onlayn mahnı: arxa axında endirilən M4A axını (diskə yazılmır).
@@ -81,6 +161,7 @@ impl Engine {
         R: std::io::Read + std::io::Seek + Send + Sync + 'static,
     {
         let eq = self.eq.clone();
+        self.preloaded = false;
         let p = match self.ensure() {
             Ok(p) => p,
             Err(e) => {
@@ -127,6 +208,7 @@ impl Engine {
             p.clear();
         }
         self.loaded = false;
+        self.preloaded = false;
     }
     pub fn seek(&mut self, secs: f64) {
         if let Some(p) = &self.player {
@@ -143,7 +225,14 @@ impl Engine {
     pub fn set_volume(&mut self, v: f32) {
         self.volume = v;
         if let Some(p) = &self.player {
-            p.set_volume(v);
+            p.set_volume(v * self.gain);
+        }
+    }
+    /// Səs normallaşdırma əmsalı (amplitud).
+    pub fn set_gain(&mut self, g: f32) {
+        self.gain = g;
+        if let Some(p) = &self.player {
+            p.set_volume(self.volume * g);
         }
     }
     /// Mahnı öz-özünə bitdimi (növbətiyə keçmək üçün).
@@ -153,4 +242,17 @@ impl Engine {
     pub fn mark_unloaded(&mut self) {
         self.loaded = false;
     }
+}
+
+fn open_file(path: &Path) -> Result<rodio::Decoder<BufReader<File>>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut b = DecoderBuilder::new()
+        .with_data(BufReader::new(file))
+        .with_byte_len(len)
+        .with_seekable(true);
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        b = b.with_hint(&ext.to_ascii_lowercase());
+    }
+    b.build().map_err(|e| e.to_string())
 }

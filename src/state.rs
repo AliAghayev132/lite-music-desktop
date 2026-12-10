@@ -36,6 +36,14 @@ pub struct OnlineEntry {
     pub secs: f64,
 }
 
+/// İnternet radiosu stansiyası.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Radio {
+    pub name: String,
+    pub url: String,
+}
+
 /// Son dinlənilən onlayn pleylist (açılanda bərpa olunur).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -71,6 +79,19 @@ pub struct Saved {
     /// Qlobal qısayollar: hərəkət → "Ctrl+M, L" kimi yazı ("" = söndürülüb, yoxdursa defolt)
     pub hotkeys: BTreeMap<String, String>,
     pub hotkeys_on: bool,
+    /// Səs normallaşdırma (mahnılar arasında eyni səs səviyyəsi)
+    pub normalize: bool,
+    /// Fasiləsiz keçid (növbəti mahnı əvvəlcədən hazırlanır)
+    pub gapless: bool,
+    /// Neçə dəfə dinlənilib (ağıllı siyahılar üçün)
+    pub plays: BTreeMap<String, u32>,
+    /// Uzun fayllarda (podkast, audiokitab) qaldığın yer
+    pub resume: BTreeMap<String, f64>,
+    /// Səs çıxışı (None = sistemin defoltu)
+    pub output_device: Option<String>,
+    pub radios: Vec<Radio>,
+    /// "İndi oxunur" ekranında sözləri göstər
+    pub show_lyrics: bool,
 }
 
 impl Default for Saved {
@@ -95,6 +116,22 @@ impl Default for Saved {
             online: None,
             hotkeys: BTreeMap::new(),
             hotkeys_on: true,
+            normalize: true,
+            gapless: true,
+            plays: BTreeMap::new(),
+            resume: BTreeMap::new(),
+            output_device: None,
+            radios: vec![
+                Radio {
+                    name: "Radio Paradise".into(),
+                    url: "https://stream.radioparadise.com/aac-128".into(),
+                },
+                Radio {
+                    name: "SomaFM Groove Salad".into(),
+                    url: "https://ice1.somafm.com/groovesalad-128-mp3".into(),
+                },
+            ],
+            show_lyrics: true,
         }
     }
 }

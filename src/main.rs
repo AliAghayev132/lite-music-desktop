@@ -8,6 +8,8 @@ mod i18n;
 mod icons;
 mod instance;
 mod library;
+mod loudness;
+mod lyrics;
 mod media;
 mod memory;
 mod player;

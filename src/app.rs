@@ -26,8 +26,10 @@ pub enum View {
     Favorites,
     Playlist(usize),
     NowPlaying,
-    /// Son onlayn (YouTube) pleylist
+    /// Son onlayn (YouTube) pleylist və radio
     Online,
+    /// Ağıllı siyahılar: 0 = ən çox dinlənən, 1 = son əlavə olunan, 2 = heç dinlənməyən
+    Smart(u8),
 }
 
 #[derive(Clone, PartialEq)]
@@ -121,6 +123,23 @@ pub struct App {
     watcher: Option<notify::RecommendedWatcher>,
     /// Son fayl dəyişikliyi (bir neçə dəyişiklik bir skanda birləşsin)
     fs_changed: Arc<Mutex<Option<Instant>>>,
+    /// Səs normallaşdırma ölçmələri (arxa axında, bir-bir)
+    gain_tx: Sender<(String, PathBuf)>,
+    gain_rx: Receiver<(String, Option<f32>)>,
+    gain_pending: HashSet<String>,
+    lib_dirty: bool,
+    /// Fasiləsiz keçid üçün əvvəlcədən yüklənmiş mahnı (növbədəki yeri, rel)
+    preload: Option<(usize, String)>,
+    /// Radioya qoşulma
+    radio_job: Option<(String, Receiver<Result<(crate::stream::RadioStream, Option<&'static str>), String>>)>,
+    /// Cari mahnının sözləri (açar: rel)
+    lyrics: Option<(String, Option<Arc<crate::lyrics::Lyrics>>)>,
+    /// Səs çıxışları siyahısı (Ayarlarda göstərilir)
+    pub devices: Vec<String>,
+    /// Onlayn bölməsində: 0 = YouTube, 1 = Radio
+    pub online_tab: u8,
+    /// Yeni radio formu (ad, link)
+    pub radio_form: (String, String),
     pub hotkeys: Option<Hotkeys>,
     /// Mini pleyer açıqdır
     pub mini: bool,
@@ -162,6 +181,19 @@ impl App {
         let tracks = library::load_cache(&s.music_dir);
         let c2 = ctx.clone();
         let (url_tx, url_rx) = channel();
+        // Səs səviyyəsi ölçən tək işçi axın
+        let (gain_tx, grx) = channel::<(String, PathBuf)>();
+        let (gtx, gain_rx) = channel();
+        let gctx = ctx.clone();
+        std::thread::spawn(move || {
+            while let Ok((rel, path)) = grx.recv() {
+                let g = crate::loudness::gain_for(&path);
+                if gtx.send((rel, g)).is_err() {
+                    break;
+                }
+                gctx.request_repaint();
+            }
+        });
         let mut app = App {
             by_rel: HashMap::new(),
             tracks,
@@ -201,6 +233,16 @@ impl App {
             lazy: None,
             online_busy: None,
             online_rx: None,
+            gain_tx,
+            gain_rx,
+            gain_pending: HashSet::new(),
+            lib_dirty: false,
+            preload: None,
+            radio_job: None,
+            lyrics: None,
+            devices: Vec::new(),
+            online_tab: 0,
+            radio_form: (String::new(), String::new()),
             watcher: None,
             fs_changed: Arc::new(Mutex::new(None)),
             hotkeys: Hotkeys::new(&ctx),
@@ -212,6 +254,7 @@ impl App {
             s,
         };
         app.reindex();
+        app.engine.set_device(app.s.output_device.clone());
         app.rebuild_online();
         app.apply_hotkeys();
         app.watch_dir();
@@ -399,10 +442,24 @@ impl App {
     fn load(&mut self, rel: &str, start: f64, play: bool) -> bool {
         self.lazy = None;
         self.stream_job = None;
-        if crate::stream::is_online(rel) {
-            self.start_stream(rel, start, play);
+        self.radio_job = None;
+        self.preload = None;
+        if crate::stream::is_radio(rel) {
+            self.start_radio(rel);
             return true;
         }
+        if crate::stream::is_online(rel) {
+            self.engine.set_gain(1.0);
+            self.start_stream(rel, start, play);
+            self.started(rel);
+            return true;
+        }
+        // Uzun fayllarda (podkast) qaldığın yerdən davam et
+        let start = if start < 0.5 {
+            self.s.resume.get(rel).map(|p| (p - 3.0).max(0.0)).unwrap_or(start)
+        } else {
+            start
+        };
         let path = self
             .s
             .music_dir
@@ -411,6 +468,7 @@ impl App {
             Ok(()) => {
                 self.current = Some(rel.to_string());
                 self.error = None;
+                self.started(rel);
                 self.update_media();
                 true
             }
@@ -802,6 +860,7 @@ impl App {
     /// Saxlanılmış onlayn pleylistdən mahnı xəritəsini qurur.
     fn rebuild_online(&mut self) {
         self.online.clear();
+        self.add_radio_tracks();
         if let Some(l) = &self.s.online {
             for e in &l.entries {
                 let rel = format!("yt:{}", e.id);
@@ -822,6 +881,28 @@ impl App {
                     },
                 );
             }
+        }
+    }
+
+    fn add_radio_tracks(&mut self) {
+        for r in self.s.radios.clone() {
+            let rel = format!("radio:{}", r.url);
+            self.online.insert(
+                rel.clone(),
+                Track {
+                    rel,
+                    title: r.name.clone(),
+                    artist: crate::i18n::t("İnternet radiosu", "Internet radio").into(),
+                    album: String::new(),
+                    track_no: 0,
+                    secs: 0.0,
+                    mtime: 0,
+                    size: 0,
+                    has_art: false,
+                    added: 0,
+                    gain: None,
+                },
+            );
         }
     }
 
@@ -892,7 +973,7 @@ impl App {
 
     /// Onlayn mahnı hazırlanır (link alınır / ilk hissə endirilir).
     pub fn stream_loading(&self) -> bool {
-        self.stream_job.is_some()
+        self.stream_job.is_some() || self.radio_job.is_some()
     }
 
     fn cached_url(&self, id: &str) -> Option<String> {
@@ -986,6 +1067,278 @@ impl App {
         self.notify(crate::i18n::t("Yükləmə başladı", "Download started").into());
     }
 
+    // ------------------------------------------------------------ mahnı başlayanda
+
+    /// Yeni mahnı başladı: dinlənmə sayı, səs normallaşdırma, sözlər.
+    fn started(&mut self, rel: &str) {
+        *self.s.plays.entry(rel.to_string()).or_insert(0) += 1;
+        self.apply_gain();
+        // Növbəti yerli mahnının səviyyəsini də əvvəlcədən ölç
+        if let Some(next) = self.s.queue.get(self.s.queue_pos + 1).cloned() {
+            self.want_gain(&next);
+        }
+    }
+
+    /// Cari mahnıya normallaşdırma əmsalını tətbiq et (bilinmirsə ölçməyə göndər).
+    pub fn apply_gain(&mut self) {
+        let Some(rel) = self.current.clone() else { return };
+        let g = if self.s.normalize && !crate::stream::is_online(&rel) && !crate::stream::is_radio(&rel) {
+            match self.track(&rel).and_then(|t| t.gain) {
+                Some(db) => crate::loudness::factor(db),
+                None => {
+                    self.want_gain(&rel);
+                    1.0
+                }
+            }
+        } else {
+            1.0
+        };
+        self.engine.set_gain(g);
+    }
+
+    fn want_gain(&mut self, rel: &str) {
+        if !self.s.normalize || crate::stream::is_online(rel) || crate::stream::is_radio(rel) {
+            return;
+        }
+        let Some(t) = self.by_rel.get(rel).map(|&i| &self.tracks[i]) else { return };
+        if t.gain.is_some() || !self.gain_pending.insert(rel.to_string()) {
+            return;
+        }
+        let _ = self.gain_tx.send((rel.to_string(), t.path(&self.s.music_dir)));
+    }
+
+    fn poll_gain(&mut self) {
+        while let Ok((rel, g)) = self.gain_rx.try_recv() {
+            self.gain_pending.remove(&rel);
+            if let Some(&i) = self.by_rel.get(&rel) {
+                // Ölçülə bilmədisə 0 dB yaz ki, hər dəfə yenidən cəhd etməsin
+                self.tracks[i].gain = Some(g.unwrap_or(0.0));
+                self.lib_dirty = true;
+                self.mark_dirty();
+            }
+            if self.current.as_deref() == Some(rel.as_str()) {
+                self.apply_gain();
+            }
+        }
+    }
+
+    /// Fasiləsiz keçid: cari mahnının son 2 saniyəsində növbətini oyunçuya əlavə et.
+    fn maybe_preload(&mut self) {
+        if !self.s.gapless || self.preload.is_some() || !self.engine.is_playing() {
+            return;
+        }
+        if self.sleep == Some(Sleep::EndOfSong) {
+            return;
+        }
+        let dur = self.duration();
+        if dur <= 0.0 || dur - self.engine.position() > 2.0 {
+            return;
+        }
+        let Some(cur) = self.current.clone() else { return };
+        if crate::stream::is_online(&cur) || crate::stream::is_radio(&cur) {
+            return;
+        }
+        let n = self.s.queue.len();
+        let pos = if self.s.repeat == Repeat::One {
+            self.s.queue_pos
+        } else if self.s.queue_pos + 1 < n {
+            self.s.queue_pos + 1
+        } else if self.s.repeat == Repeat::All && n > 0 {
+            0
+        } else {
+            return;
+        };
+        let rel = self.s.queue[pos].clone();
+        let Some(t) = self.by_rel.get(&rel).map(|&i| &self.tracks[i]) else { return };
+        let path = t.path(&self.s.music_dir);
+        if self.engine.preload(&path).is_ok() && self.engine.is_preloaded() {
+            self.preload = Some((pos, rel));
+        }
+    }
+
+    /// Uzun fayllar (20 dəq+) üçün qaldığın yeri yadda saxla.
+    fn save_resume(&mut self) {
+        let Some(rel) = self.current.clone() else { return };
+        let dur = self.duration();
+        if dur < 20.0 * 60.0 || crate::stream::is_online(&rel) || crate::stream::is_radio(&rel) {
+            return;
+        }
+        let pos = self.engine.position();
+        if pos > 30.0 && dur - pos > 30.0 {
+            self.s.resume.insert(rel, pos);
+        }
+    }
+
+    /// Mahnı sona çatdı: qaldığı yer silinsin.
+    fn finish_resume_of_current(&mut self) {
+        if let Some(rel) = &self.current {
+            if self.s.resume.remove(rel).is_some() {
+                self.mark_dirty();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ radio
+
+    fn start_radio(&mut self, rel: &str) {
+        self.engine.stop();
+        self.engine.set_gain(1.0);
+        self.current = Some(rel.to_string());
+        self.error = None;
+        let Some(url) = crate::stream::radio_url(rel).map(String::from) else { return };
+        let (tx, rx) = channel();
+        self.radio_job = Some((rel.to_string(), rx));
+        let ctx = self.art.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::stream::RadioStream::open(&url));
+            ctx.request_repaint();
+        });
+        *self.s.plays.entry(rel.to_string()).or_insert(0) += 1;
+        self.update_media();
+    }
+
+    fn poll_radio(&mut self) {
+        let Some((rel, rx)) = &self.radio_job else { return };
+        let Ok(res) = rx.try_recv() else { return };
+        let rel = rel.clone();
+        self.radio_job = None;
+        if self.current.as_deref() != Some(rel.as_str()) {
+            return;
+        }
+        match res.and_then(|(s, hint)| self.engine.load_radio(s, hint)) {
+            Ok(()) => self.error = None,
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.notify(format!("{}: {e}", crate::i18n::t("Radio açılmadı", "Couldn't open the radio")));
+            }
+        }
+        self.update_media();
+    }
+
+    pub fn add_radio(&mut self, name: &str, url: &str) {
+        let url = url.trim().to_string();
+        if url.is_empty() || self.s.radios.iter().any(|r| r.url == url) {
+            return;
+        }
+        let name = if name.trim().is_empty() { url.clone() } else { name.trim().to_string() };
+        self.s.radios.push(crate::state::Radio { name, url });
+        self.rebuild_online();
+        self.mark_dirty();
+    }
+
+    pub fn remove_radio(&mut self, url: &str) {
+        self.s.radios.retain(|r| r.url != url);
+        self.rebuild_online();
+        self.mark_dirty();
+    }
+
+    pub fn radio_rels(&self) -> Vec<String> {
+        self.s.radios.iter().map(|r| format!("radio:{}", r.url)).collect()
+    }
+
+    // ------------------------------------------------------------ sözlər
+
+    /// Mahnının sözləri (fayldan bir dəfə oxunur, cari mahnı üçün saxlanır).
+    pub fn lyrics_for(&mut self, rel: &str) -> Option<Arc<crate::lyrics::Lyrics>> {
+        if let Some((r, l)) = &self.lyrics {
+            if r == rel {
+                return l.clone();
+            }
+        }
+        let l = self
+            .by_rel
+            .get(rel)
+            .map(|&i| self.tracks[i].path(&self.s.music_dir))
+            .and_then(|p| crate::lyrics::load(&p))
+            .map(Arc::new);
+        self.lyrics = Some((rel.to_string(), l.clone()));
+        l
+    }
+
+    // ------------------------------------------------------------ səs çıxışı
+
+    pub fn refresh_devices(&mut self) {
+        self.devices = crate::player::output_devices();
+    }
+
+    pub fn set_output(&mut self, name: Option<String>) {
+        let pos = self.engine.position();
+        let playing = self.engine.is_playing();
+        self.s.output_device = name.clone();
+        self.engine.set_device(name);
+        self.mark_dirty();
+        if let Some(rel) = self.current.clone() {
+            if !crate::stream::is_radio(&rel) {
+                self.load(&rel, pos, playing);
+            } else if playing {
+                self.load(&rel, 0.0, true);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ M3U
+
+    /// Pleylisti M3U faylı kimi yaz (mütləq yollarla — başqa pleyerlər də açır).
+    pub fn export_m3u(&mut self, idx: usize, file: &Path) {
+        let Some(pl) = self.s.playlists.get(idx) else { return };
+        let mut out = String::from("#EXTM3U\n");
+        for rel in &pl.tracks {
+            if let Some(t) = self.track(rel) {
+                let who = if t.artist.is_empty() { t.title.clone() } else { format!("{} - {}", t.artist, t.title) };
+                out.push_str(&format!("#EXTINF:{},{}\n{}\n", t.secs.round() as i64, who, t.path(&self.s.music_dir).display()));
+            }
+        }
+        match std::fs::write(file, out) {
+            Ok(()) => self.notify(crate::i18n::t("Pleylist ixrac olundu", "Playlist exported").into()),
+            Err(e) => self.notify(e.to_string()),
+        }
+    }
+
+    /// M3U faylından pleylist yarat: kitabxanadakı mahnılar yolu və ya adı ilə tapılır.
+    pub fn import_m3u(&mut self, file: &Path) {
+        let Ok(bytes) = std::fs::read(file) else { return };
+        let text = String::from_utf8_lossy(&bytes);
+        let base = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        let root = self.s.music_dir.clone();
+        let by_name: HashMap<String, String> = self
+            .tracks
+            .iter()
+            .filter_map(|t| t.rel.rsplit('/').next().map(|n| (n.to_lowercase(), t.rel.clone())))
+            .collect();
+        let mut rels = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let p = PathBuf::from(line.replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR));
+            let p = if p.is_absolute() { p } else { base.join(p) };
+            let rel = p
+                .strip_prefix(&root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .filter(|r| self.by_rel.contains_key(r))
+                .or_else(|| {
+                    p.file_name()
+                        .and_then(|n| by_name.get(&n.to_string_lossy().to_lowercase()).cloned())
+                });
+            if let Some(r) = rel {
+                rels.push(r);
+            }
+        }
+        if rels.is_empty() {
+            self.notify(crate::i18n::t("Kitabxanada uyğun mahnı tapılmadı", "No matching songs in the library").into());
+            return;
+        }
+        let name = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "M3U".into());
+        let n = rels.len();
+        self.s.playlists.push(Playlist { name, tracks: rels });
+        self.mark_dirty();
+        self.notify(format!("{n} {}", crate::i18n::t("mahnı idxal olundu", "songs imported")));
+    }
+
     // ------------------------------------------------------------ qlobal qısayollar, mini pleyer
 
     pub fn apply_hotkeys(&mut self) {
@@ -1038,6 +1391,10 @@ impl App {
     }
 
     pub fn save_now(&mut self) {
+        if self.lib_dirty {
+            self.lib_dirty = false;
+            library::save_cache(&self.s.music_dir, &self.tracks);
+        }
         // Onlayn mahnı hələ başlamayıbsa, yadda saxlanan mövqe itməsin
         self.s.position = match (&self.lazy, &self.stream_job) {
             (Some((_, p)), _) => *p,
@@ -1168,6 +1525,8 @@ impl App {
         self.poll_scan();
         self.poll_online();
         self.poll_stream();
+        self.poll_radio();
+        self.poll_gain();
         let acts = self.hotkeys.as_mut().map(|h| h.poll()).unwrap_or_default();
         for a in acts {
             self.do_action(a, ctx);
@@ -1182,7 +1541,27 @@ impl App {
             self.rescan();
         }
 
-        if self.engine.finished() {
+        // Fasiləsiz keçid: əvvəlcədən yüklənmiş mahnıya keçildi
+        if self.engine.take_advanced() {
+            if let Some((pos, rel)) = self.preload.take() {
+                self.finish_resume_of_current();
+                let pos = self.s.queue.iter().position(|r| *r == rel).unwrap_or(pos);
+                self.s.queue_pos = pos;
+                self.current = Some(rel.clone());
+                self.started(&rel);
+                self.update_media();
+                self.mark_dirty();
+            }
+        }
+        self.maybe_preload();
+        if self.engine.finished()
+            && self.current.as_deref().map(crate::stream::is_radio).unwrap_or(false)
+        {
+            self.engine.mark_unloaded();
+            self.error = Some(crate::i18n::t("Radio bağlantısı kəsildi", "Radio connection lost").into());
+            self.update_media();
+        } else if self.engine.finished() {
+            self.finish_resume_of_current();
             if self.sleep == Some(Sleep::EndOfSong) {
                 self.sleep = None;
                 self.engine.mark_unloaded();
@@ -1242,6 +1621,7 @@ impl App {
         }
         if self.engine.is_playing() && self.last_pos_save.elapsed() > Duration::from_secs(10) {
             self.last_pos_save = Instant::now();
+            self.save_resume();
             self.mark_dirty();
         }
 

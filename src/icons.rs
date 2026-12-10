@@ -88,6 +88,8 @@ icon!(
 icon!(MORE, "M10,5a2,2 0 1,0 4,0a2,2 0 1,0 -4,0z M10,12a2,2 0 1,0 4,0a2,2 0 1,0 -4,0z M10,19a2,2 0 1,0 4,0a2,2 0 1,0 -4,0z");
 icon!(ONLINE, "M6.5,19a4.5,4.5 0 0,1 -0.6,-8.96A6,6 0 0,1 17.6,9.1A5,5 0 0,1 18,19z");
 icon!(MINI, "M2,4h20v16H2z M4,6v12h16V6z M11,11h8v6h-8z", "evenodd");
+icon!(CHART, "M4,20h4V10H4z M10,20h4V4h-4z M16,20h4V13h-4z");
+icon!(RADIO, "M3,8 L17,3 L17.7,4.9 L9.5,8 H21 V21 H3z M5,10 v9 h14 v-9z M9,12 a2.5,2.5 0 1,0 0.01,0z M14,12h3v1.5h-3z M14,15h3v1.5h-3z", "evenodd");
 icon!(TRASH, "M8,3h8v2h5v2H3V5h5z M5,8h14l-1,13H6z");
 
 pub type Icon = (&'static str, &'static str, &'static str);

@@ -321,6 +321,171 @@ impl Drop for HttpStream {
     }
 }
 
+// ------------------------------------------------------------ internet radiosu
+
+/// Radio stansiyası "radio:<url>" kimi növbədə saxlanır.
+pub fn is_radio(rel: &str) -> bool {
+    rel.starts_with("radio:")
+}
+
+pub fn radio_url(rel: &str) -> Option<&str> {
+    rel.strip_prefix("radio:")
+}
+
+/// Bufer limiti: radio saatlarla çalsa da yaddaş artmır.
+const RADIO_BUF: usize = 512 * 1024;
+
+struct RadioBuf {
+    data: std::collections::VecDeque<u8>,
+    done: bool,
+    error: Option<String>,
+}
+
+struct RadioShared {
+    buf: Mutex<RadioBuf>,
+    cv: Condvar,
+    cancel: AtomicBool,
+}
+
+/// Sonu olmayan axın (Read). Geri çəkmək olmur; yaddaş sabitdir.
+pub struct RadioStream {
+    shared: Arc<RadioShared>,
+    pos: u64,
+}
+
+impl RadioStream {
+    /// Stansiyaya qoşulur; (axın, dekoder üçün format işarəsi).
+    pub fn open(url: &str) -> Result<(RadioStream, Option<&'static str>), String> {
+        let url = resolve_playlist(url)?;
+        let resp = ureq::get(&url)
+            .header("User-Agent", "LiteMusic/1.0")
+            .header("Icy-MetaData", "0")
+            .call()
+            .map_err(|e| e.to_string())?;
+        let ctype = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let hint = if ctype.contains("aac") {
+            Some("aac")
+        } else if ctype.contains("ogg") {
+            Some("ogg")
+        } else if ctype.contains("flac") {
+            Some("flac")
+        } else if ctype.contains("mpeg") || ctype.contains("mp3") {
+            Some("mp3")
+        } else {
+            None
+        };
+        let shared = Arc::new(RadioShared {
+            buf: Mutex::new(RadioBuf {
+                data: std::collections::VecDeque::with_capacity(RADIO_BUF),
+                done: false,
+                error: None,
+            }),
+            cv: Condvar::new(),
+            cancel: AtomicBool::new(false),
+        });
+        let sh = shared.clone();
+        let mut reader = resp.into_body().into_reader();
+        std::thread::spawn(move || {
+            let mut chunk = vec![0u8; 16 * 1024];
+            loop {
+                if sh.cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let r = reader.read(&mut chunk);
+                let mut b = sh.buf.lock().unwrap();
+                match r {
+                    Ok(0) => b.done = true,
+                    Ok(n) => {
+                        // Bufer dolubsa oxuyucunu gözlə
+                        while b.data.len() + n > RADIO_BUF && !sh.cancel.load(Ordering::Relaxed) {
+                            b = sh.cv.wait(b).unwrap();
+                        }
+                        b.data.extend(&chunk[..n]);
+                    }
+                    Err(e) => {
+                        b.error = Some(e.to_string());
+                        b.done = true;
+                    }
+                }
+                sh.cv.notify_all();
+                if b.done {
+                    return;
+                }
+            }
+        });
+        Ok((RadioStream { shared, pos: 0 }, hint))
+    }
+}
+
+/// .pls / .m3u linkləri: içindəki ilk axın linkini götür.
+fn resolve_playlist(url: &str) -> Result<String, String> {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split('?').next().unwrap_or("");
+    if !(path.ends_with(".pls") || path.ends_with(".m3u") || path.ends_with(".m3u8")) {
+        return Ok(url.to_string());
+    }
+    let text = ureq::get(url)
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_body()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    text.lines()
+        .map(str::trim)
+        .find_map(|l| {
+            let l = l.split_once('=').filter(|(k, _)| k.to_ascii_lowercase().starts_with("file")).map(|(_, v)| v).unwrap_or(l);
+            l.starts_with("http").then(|| l.to_string())
+        })
+        .ok_or_else(|| crate::i18n::t("Pleylistdə axın linki yoxdur", "No stream link in the playlist").into())
+}
+
+impl Read for RadioStream {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut b = self.shared.buf.lock().unwrap();
+        while b.data.is_empty() && !b.done {
+            b = self.shared.cv.wait(b).unwrap();
+        }
+        if b.data.is_empty() {
+            return match &b.error {
+                Some(e) => Err(std::io::Error::other(e.clone())),
+                None => Ok(0),
+            };
+        }
+        let n = b.data.len().min(out.len());
+        for (i, v) in b.data.drain(..n).enumerate() {
+            out[i] = v;
+        }
+        self.pos += n as u64;
+        self.shared.cv.notify_all();
+        Ok(n)
+    }
+}
+
+impl Seek for RadioStream {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        // Yalnız "harada yam?" sualı dəstəklənir
+        match to {
+            SeekFrom::Current(0) => Ok(self.pos),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "radio stream")),
+        }
+    }
+}
+
+impl Drop for RadioStream {
+    fn drop(&mut self) {
+        self.shared.cancel.store(true, Ordering::Relaxed);
+        self.shared.cv.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +540,55 @@ mod tests {
         let mut all = Vec::new();
         s.read_to_end(&mut all).unwrap();
         assert_eq!(all, body);
+    }
+
+    #[test]
+    fn radio_stream_reads_continuously() {
+        // 2 MB "radio" axını: bufer 512 KB-dan böyük olmamalı, bütün baytlar gəlməli
+        use std::net::TcpListener;
+        let body: Vec<u8> = (0..2_000_000).map(|i| (i % 253) as u8).collect();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let b2 = body.clone();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n");
+            let _ = s.write_all(&b2);
+        });
+        let (mut r, hint) = RadioStream::open(&format!("http://{addr}/live")).unwrap();
+        assert_eq!(hint, Some("mp3"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(r.shared.buf.lock().unwrap().data.len() <= RADIO_BUF);
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, body);
+        assert!(r.seek(SeekFrom::Start(0)).is_err());
+        assert_eq!(r.seek(SeekFrom::Current(0)).unwrap(), body.len() as u64);
+    }
+
+    #[test]
+    fn decodes_mp3_radio() {
+        use std::net::TcpListener;
+        let Ok(body) = std::fs::read("/tmp/lmtest/radio-test.mp3") else { return };
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n");
+            let _ = s.write_all(&body);
+        });
+        let (r, hint) = RadioStream::open(&format!("http://{addr}/stream")).unwrap();
+        let mut b = rodio::decoder::DecoderBuilder::new().with_data(r).with_seekable(false);
+        if let Some(h) = hint {
+            b = b.with_hint(h);
+        }
+        let dec = b.build().unwrap();
+        let n = dec.take(44100 * 2).count();
+        assert!(n > 40000, "decoded {n}");
     }
 
     #[test]
