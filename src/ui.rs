@@ -117,7 +117,7 @@ fn groups(app: &mut App) -> Rc<Groups> {
 }
 
 fn matches(tr: &Track, q: &str) -> bool {
-    q.is_empty() || tr.search.contains(q)
+    tr.matches(q)
 }
 
 fn unknown_artist() -> &'static str {

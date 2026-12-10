@@ -11,6 +11,7 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -116,6 +117,10 @@ pub struct App {
     pub online_busy: Option<String>,
     online_rx: Option<Receiver<OnlineMsg>>,
 
+    /// Musiqi qovluğunu izləyən OS xidməti (dəyişiklik olanda yenidən skan)
+    watcher: Option<notify::RecommendedWatcher>,
+    /// Son fayl dəyişikliyi (bir neçə dəyişiklik bir skanda birləşsin)
+    fs_changed: Arc<Mutex<Option<Instant>>>,
     pub hotkeys: Option<Hotkeys>,
     /// Mini pleyer açıqdır
     pub mini: bool,
@@ -196,6 +201,8 @@ impl App {
             lazy: None,
             online_busy: None,
             online_rx: None,
+            watcher: None,
+            fs_changed: Arc::new(Mutex::new(None)),
             hotkeys: Hotkeys::new(&ctx),
             mini: false,
             mini_list: false,
@@ -207,6 +214,7 @@ impl App {
         app.reindex();
         app.rebuild_online();
         app.apply_hotkeys();
+        app.watch_dir();
         app.rescan();
         // Son mahnını bərpa et (pauzada, qaldığı yerdən)
         if let Some(rel) = app.s.queue.get(app.s.queue_pos).cloned() {
@@ -318,7 +326,34 @@ impl App {
         self.reindex();
         self.art.clear();
         self.mark_dirty();
+        self.watch_dir();
         self.rescan();
+    }
+
+    /// Musiqi qovluğunu OS vasitəsilə izlə: əvvəllər hər 45 s bütün qovluq gəzilirdi,
+    /// indi yalnız fayl əlavə olunanda / silinəndə / dəyişəndə skan edilir.
+    fn watch_dir(&mut self) {
+        use notify::{EventKind, RecursiveMode, Watcher};
+        self.watcher = None;
+        let flag = self.fs_changed.clone();
+        let ctx = self.art.ctx.clone();
+        let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else { return };
+            if matches!(ev.kind, EventKind::Access(_)) {
+                return;
+            }
+            // Yalnız səs faylları və qovluqlar maraqlıdır (şəkil, .lrc və s. yox)
+            if !ev.paths.iter().any(|p| library::is_audio(p) || p.extension().is_none()) {
+                return;
+            }
+            *flag.lock().unwrap() = Some(Instant::now());
+            ctx.request_repaint_after(Duration::from_millis(1600));
+        });
+        if let Ok(mut w) = w {
+            if w.watch(&self.s.music_dir, RecursiveMode::Recursive).is_ok() {
+                self.watcher = Some(w);
+            }
+        }
     }
 
     /// Faylları musiqi qovluğuna kopyalayır (sürüşdürüb buraxma və "Musiqi əlavə et").
@@ -748,7 +783,8 @@ impl App {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let mut t = library::read_track(&path, e.rel.clone(), mtime, size);
-            t.search = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+            t.added = self.tracks[i].added;
+            t.gain = self.tracks[i].gain;
             self.tracks[i] = t;
             self.reindex();
             library::save_cache(&self.s.music_dir, &self.tracks);
@@ -769,7 +805,6 @@ impl App {
         if let Some(l) = &self.s.online {
             for e in &l.entries {
                 let rel = format!("yt:{}", e.id);
-                let search = format!("{} {}", e.title, e.artist).to_lowercase();
                 self.online.insert(
                     rel.clone(),
                     Track {
@@ -782,7 +817,8 @@ impl App {
                         mtime: 0,
                         size: 0,
                         has_art: true,
-                        search,
+                        added: 0,
+                        gain: None,
                     },
                 );
             }
@@ -1185,8 +1221,18 @@ impl App {
             }
         }
 
-        // Qovluq dəyişikliklərini tutmaq üçün arabir yüngül yenidən skan
-        if !self.scanning && self.last_scan.elapsed() > Duration::from_secs(45) {
+        // Qovluqda dəyişiklik: son hadisədən 1.5 s sonra bir dəfə skan et.
+        // İzləyici yoxdursa (şəbəkə diski və s.) köhnə üsul: arabir yoxla.
+        let fs = *self.fs_changed.lock().unwrap();
+        let due = match fs {
+            Some(t) => t.elapsed() > Duration::from_millis(1500),
+            None => {
+                self.watcher.is_none() && self.last_scan.elapsed() > Duration::from_secs(60)
+                    || self.last_scan.elapsed() > Duration::from_secs(15 * 60)
+            }
+        };
+        if due && !self.scanning {
+            *self.fs_changed.lock().unwrap() = None;
             self.rescan();
         }
         if let Some(d) = self.dirty {
@@ -1208,7 +1254,11 @@ impl App {
             || self.online_rx.is_some()
             || self.mini
         {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            // Pəncərə fokusda deyilsə (arxa planda çalır) saniyədə bir dəfə kifayətdir
+            let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+            let busy = self.scanning || self.dl.busy() || self.stream_job.is_some() || self.online_rx.is_some();
+            let ms = if focused || busy || self.mini { 250 } else { 1000 };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         } else {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
@@ -1284,9 +1334,17 @@ pub struct Art {
     /// Pəncərə gizlidir/gizlənir: yeni şəkil yükləmə.
     pub paused: bool,
     pending: HashSet<String>,
-    req: Sender<(String, PathBuf, u32)>,
+    req: Sender<ArtReq>,
     res: Receiver<(String, Option<ColorImage>)>,
     big: Option<(String, Option<TextureHandle>)>,
+}
+
+struct ArtReq {
+    key: String,
+    path: PathBuf,
+    size: u32,
+    /// Diskdəki kiçik şəkil keşinin adı (None = keşləmə)
+    disk: Option<String>,
 }
 
 /// Siyahı sətirləri, alt panel, növbə (ekranda 34–60 px; 1.5x miqyasda da kəskin qalır).
@@ -1299,17 +1357,14 @@ const MAX_MEDIUM: usize = 48; // ən çox ~6 MB
 
 impl Art {
     fn new(ctx: egui::Context) -> Art {
-        let (req, rx) = channel::<(String, PathBuf, u32)>();
+        let (req, rx) = channel::<ArtReq>();
         let (tx, res) = channel();
         let c = ctx.clone();
         std::thread::spawn(move || {
-            while let Ok((key, path, size)) = rx.recv() {
-                let bytes = match path.to_str().and_then(crate::stream::video_id) {
-                    Some(id) => crate::youtube::fetch_thumb(id),
-                    None => library::read_art(&path),
-                };
-                let img = bytes.and_then(|b| decode(&b, size));
-                if tx.send((key, img)).is_err() {
+            let dir = thumb_dir();
+            while let Ok(r) = rx.recv() {
+                let img = load_art(&r, &dir);
+                if tx.send((r.key, img)).is_err() {
                     break;
                 }
                 c.request_repaint();
@@ -1412,7 +1467,14 @@ impl Art {
         if !self.pending.contains(&key) {
             self.pending.insert(key.clone());
             let size = if medium { MEDIUM } else { SMALL };
-            let _ = self.req.send((key, t.path(root), size));
+            // Diskdəki keş: fayl dəyişəndə (ölçü/vaxt) adı da dəyişir
+            let disk = Some(format!("{:016x}-{size}", fnv(&format!("{key}|{}|{}", t.size, t.mtime))));
+            let _ = self.req.send(ArtReq {
+                key,
+                path: t.path(root),
+                size,
+                disk,
+            });
         }
         None
     }
@@ -1431,16 +1493,85 @@ impl Art {
                 } else {
                     root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
                 };
-                let _ = self.req.send((format!("big:{rel}"), path, BIG));
+                let _ = self.req.send(ArtReq {
+                    key: format!("big:{rel}"),
+                    path,
+                    size: BIG,
+                    disk: None,
+                });
                 None
             }
         }
     }
 }
 
+fn thumb_dir() -> PathBuf {
+    let d = crate::state::data_dir().join("thumbs");
+    let _ = std::fs::create_dir_all(&d);
+    // Keş çox böyüyübsə (köhnə fayllar), sıfırla
+    if std::fs::read_dir(&d).map(|r| r.count() > 6000).unwrap_or(false) {
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::create_dir_all(&d);
+    }
+    d
+}
+
+/// Sabit (versiyadan asılı olmayan) qısa hash — keş faylının adı üçün.
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Şəkli yüklə: əvvəl disk keşi (kiçik JPEG), yoxdursa mənbədən oxu, kiçilt və keşə yaz.
+fn load_art(r: &ArtReq, dir: &Path) -> Option<ColorImage> {
+    let cached = r.disk.as_ref().map(|n| dir.join(format!("{n}.jpg")));
+    if let Some(f) = &cached {
+        if let Ok(b) = std::fs::read(f) {
+            if let Some(img) = decode(&b, r.size) {
+                return Some(img);
+            }
+        }
+    }
+    let bytes = match r.path.to_str().and_then(crate::stream::video_id) {
+        Some(id) => crate::youtube::fetch_thumb(id),
+        None => library::read_art(&r.path),
+    }?;
+    let rgba = decode_rgba(&bytes, r.size)?;
+    if let Some(f) = &cached {
+        let rgb = image::DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
+        let mut out = Vec::new();
+        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86)
+            .encode_image(&rgb)
+            .is_ok()
+        {
+            let tmp = f.with_extension("tmp");
+            if std::fs::write(&tmp, &out).is_ok() {
+                let _ = std::fs::rename(tmp, f);
+            }
+        }
+    }
+    let (w, h) = rgba.dimensions();
+    Some(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()))
+}
+
 fn decode(bytes: &[u8], size: u32) -> Option<ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?;
-    // Kvadrat kəsik (albom üz qabığı kimi), sonra kiçilt
+    let rgba = decode_rgba(bytes, size)?;
+    let (w, h) = rgba.dimensions();
+    Some(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()))
+}
+
+/// Kvadrat kəsik + kiçiltmə. JPEG birbaşa 1/2…1/8 ölçüdə açılır: 3000×3000 üz qabığı
+/// əvvəllər ~36 MB müvəqqəti yaddaş tuturdu, indi ~1–2 MB.
+fn decode_rgba(bytes: &[u8], size: u32) -> Option<image::RgbaImage> {
+    let img = if bytes.starts_with(&[0xFF, 0xD8]) {
+        decode_jpeg_scaled(bytes, size).or_else(|| image::load_from_memory(bytes).ok())?
+    } else {
+        image::load_from_memory(bytes).ok()?
+    };
     let (w, h) = (img.width(), img.height());
     let side = w.min(h);
     let img = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
@@ -1449,9 +1580,51 @@ fn decode(bytes: &[u8], size: u32) -> Option<ColorImage> {
     } else {
         img
     };
-    let rgba = img.to_rgba8();
-    Some(ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        rgba.as_raw(),
-    ))
+    Some(img.to_rgba8())
+}
+
+fn decode_jpeg_scaled(bytes: &[u8], size: u32) -> Option<image::DynamicImage> {
+    use jpeg_decoder::{Decoder, PixelFormat};
+    let mut d = Decoder::new(std::io::Cursor::new(bytes));
+    d.read_info().ok()?;
+    let info = d.info()?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    let short = w.min(h).max(1);
+    // Kiçik tərəf ən azı `size` qalsın
+    let rw = (w * size).div_ceil(short).min(w) as u16;
+    let rh = (h * size).div_ceil(short).min(h) as u16;
+    let (ow, oh) = d.scale(rw.max(1), rh.max(1)).ok()?;
+    let px = d.decode().ok()?;
+    let info = d.info()?;
+    let (ow, oh) = (ow as u32, oh as u32);
+    match info.pixel_format {
+        PixelFormat::RGB24 => image::RgbImage::from_raw(ow, oh, px).map(image::DynamicImage::ImageRgb8),
+        PixelFormat::L8 => image::GrayImage::from_raw(ow, oh, px).map(image::DynamicImage::ImageLuma8),
+        _ => None, // CMYK və s. — adi yola düş
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_cover_decoded_small() {
+        // 3000×2000 JPEG → kvadrat 96 px; kiçik ölçüdə açılmalıdır
+        let img = image::RgbImage::from_fn(3000, 2000, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 90]));
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 80)
+            .encode_image(&img)
+            .unwrap();
+        let scaled = decode_jpeg_scaled(&jpg, 96).unwrap();
+        assert!(scaled.width() <= 3000 / 8 + 1 && scaled.height() >= 96, "{}x{}", scaled.width(), scaled.height());
+        let out = decode_rgba(&jpg, 96).unwrap();
+        assert_eq!(out.dimensions(), (96, 96));
+        // PNG adi yolla
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(300, 200))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(decode_rgba(&png, 96).unwrap().dimensions(), (96, 96));
+    }
 }

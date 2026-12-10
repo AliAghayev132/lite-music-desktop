@@ -24,12 +24,23 @@ pub struct Track {
     pub mtime: u64,
     pub size: u64,
     pub has_art: bool,
-    /// Kiçik hərflə axtarış mətni (title + artist + album).
-    #[serde(skip)]
-    pub search: String,
+    /// Kitabxanaya ilk düşdüyü vaxt (unix san.) — "Son əlavə olunanlar" üçün.
+    #[serde(default)]
+    pub added: u64,
+    /// Səs normallaşdırma: dB (ReplayGain teqi və ya hesablanmış); None = hələ bilinmir.
+    #[serde(default)]
+    pub gain: Option<f32>,
 }
 
 impl Track {
+    /// Axtarış: ad, ifaçı və ya albom (kiçik hərflə gələn sorğu). Ayrıca surət saxlanmır.
+    pub fn matches(&self, q: &str) -> bool {
+        q.is_empty()
+            || contains_ci(&self.title, q)
+            || contains_ci(&self.artist, q)
+            || contains_ci(&self.album, q)
+    }
+
     pub fn path(&self, root: &Path) -> PathBuf {
         // Onlayn mahnı: faylı yoxdur, "yt:ID" şəkil yükləyicisinə miniatür üçün ötürülür
         if crate::stream::is_online(&self.rel) {
@@ -57,6 +68,23 @@ impl Track {
             self.artist.to_lowercase()
         }
     }
+}
+
+/// `q` artıq kiçik hərflədir; ASCII üçün ayırmasız, qalanı üçün to_lowercase.
+fn contains_ci(hay: &str, q: &str) -> bool {
+    if hay.is_ascii() && q.is_ascii() {
+        let (h, n) = (hay.as_bytes(), q.as_bytes());
+        return n.len() <= h.len()
+            && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(q)
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Sıralamada ən sonda gəlsin deyə.
@@ -145,7 +173,13 @@ pub fn scan(root: &Path, old: &[Track]) -> Scan {
             }
         }
         changed = true;
-        out.push(read_track(e.path(), rel, mtime, size));
+        let mut t = read_track(e.path(), rel, mtime, size);
+        // Teqi dəyişmiş fayl: "əlavə olunma" vaxtı və səs səviyyəsi qalır
+        if let Some(p) = prev.get(t.rel.as_str()) {
+            t.added = p.added;
+            t.gain = t.gain.or(p.gain);
+        }
+        out.push(t);
     }
     if out.len() != old.len() {
         changed = true;
@@ -167,7 +201,10 @@ fn finish(t: &mut Track) {
     if t.title.contains("  ") {
         t.title = t.title.split_whitespace().collect::<Vec<_>>().join(" ");
     }
-    t.search = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+    // köhnə keşdə "added" yoxdur — faylın vaxtı ilə doldur
+    if t.added == 0 {
+        t.added = t.mtime;
+    }
 }
 
 pub fn read_track(path: &Path, rel: String, mtime: u64, size: u64) -> Track {
@@ -185,7 +222,8 @@ pub fn read_track(path: &Path, rel: String, mtime: u64, size: u64) -> Track {
         mtime,
         size,
         has_art: false,
-        search: String::new(),
+        added: now_secs(),
+        gain: None,
     };
     if let Ok(f) = lofty::read_from_path(path) {
         t.secs = f.properties().duration().as_secs_f64();
