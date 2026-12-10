@@ -22,6 +22,11 @@ Faylları pəncərəyə sürüşdürüb buraxanda da həmin qovluğa köçürül
 - **YouTube pleylistini yükləmədən dinləmə** (Onlayn bölməsi) — son dinlədiyin pleylist yadda qalır
 - **Mini pleyer** — istənilən proqramın üstündə, ekranın yuxarı ortasında (defolt: Ctrl+M, sonra L)
 - **Qlobal qısayollar** — proqram fokusda olmasa da: oynat/pauza, növbəti/əvvəlki, səs; Ayarlarda dəyişdirilir (Windows, macOS, Linux/X11)
+- **Sinxron mahnı sözləri** (.lrc faylı və ya fayldakı sözlər)
+- **Səs normallaşdırma**, **fasiləsiz keçid**, səs çıxışını seçmək
+- **Ağıllı siyahılar**: ən çox dinlənən, son əlavə olunan, heç dinlənməyən
+- **İnternet radiosu**, M3U idxal/ixrac, uzun fayllarda qaldığın yerdən davam
+- Windows tapşırıq panelində əvvəlki / oynat / növbəti düymələri
 - Klaviatura media düymələri və OS-un "indi oxunur" paneli (Windows, macOS, Linux/MPRIS)
 - Mahnı məlumatlarını redaktə: ad, ifaçı, albom, nömrə, üz qabığı (sağ klik → Məlumatları redaktə et)
 - Pəncərəni bağlayanda musiqi arxa planda çalmağa davam edir — sağ aşağıdakı ikondan (tray) açılır və ya tam bağlanır (Windows, macOS)

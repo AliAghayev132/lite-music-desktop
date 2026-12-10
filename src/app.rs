@@ -140,6 +140,8 @@ pub struct App {
     pub online_tab: u8,
     /// Yeni radio formu (ad, link)
     pub radio_form: (String, String),
+    /// Windows tapşırıq panelindəki əvvəlki/oynat/növbəti düymələri
+    taskbar: Option<crate::taskbar::Taskbar>,
     pub hotkeys: Option<Hotkeys>,
     /// Mini pleyer açıqdır
     pub mini: bool,
@@ -150,6 +152,21 @@ pub struct App {
     pub mini_opened: Option<Instant>,
     /// Ayarlarda yeni qısayol yazılır: (hərəkət, yazılmış addımlar, son düymənin vaxtı)
     pub capture: Option<(Action, Vec<crate::hotkeys::Step>, Instant)>,
+}
+
+/// Windows: pəncərənin tapşırıq paneli önizləməsinə düymələr.
+#[cfg(windows)]
+fn make_taskbar(cc: &eframe::CreationContext<'_>) -> Option<crate::taskbar::Taskbar> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => crate::taskbar::Taskbar::new(h.hwnd.get(), &cc.egui_ctx),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn make_taskbar(_: &eframe::CreationContext<'_>) -> Option<crate::taskbar::Taskbar> {
+    None
 }
 
 struct StreamJob {
@@ -245,6 +262,7 @@ impl App {
             radio_form: (String::new(), String::new()),
             watcher: None,
             fs_changed: Arc::new(Mutex::new(None)),
+            taskbar: make_taskbar(cc),
             hotkeys: Hotkeys::new(&ctx),
             mini: false,
             mini_list: false,
@@ -1527,6 +1545,16 @@ impl App {
         self.poll_stream();
         self.poll_radio();
         self.poll_gain();
+        if let Some(tb) = &self.taskbar {
+            tb.set_playing(self.engine.is_playing());
+            for e in tb.poll() {
+                match e {
+                    crate::taskbar::Ev::Prev => self.prev(),
+                    crate::taskbar::Ev::Toggle => self.toggle(),
+                    crate::taskbar::Ev::Next => self.next(false),
+                }
+            }
+        }
         let acts = self.hotkeys.as_mut().map(|h| h.poll()).unwrap_or_default();
         for a in acts {
             self.do_action(a, ctx);

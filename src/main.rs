@@ -15,6 +15,7 @@ mod memory;
 mod player;
 mod state;
 mod stream;
+mod taskbar;
 mod theme;
 mod tray;
 mod ui;

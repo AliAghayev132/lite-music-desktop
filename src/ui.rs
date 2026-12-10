@@ -295,7 +295,12 @@ fn track_row(
     }
     let crect = Rect::from_min_size(egui::pos2(x, rect.center().y - 20.0), Vec2::splat(40.0));
     let tex = art.thumb(root, tr);
-    cover(ui, crect, tex.as_ref(), icons::NOTE);
+    cover(
+        ui,
+        crect,
+        tex.as_ref(),
+        if crate::stream::is_radio(&tr.rel) { icons::RADIO } else { icons::NOTE },
+    );
     if hovered && !current {
         ui.painter()
             .rect_filled(crect, 0.0, Color32::from_black_alpha(140));
@@ -340,7 +345,7 @@ fn track_row(
     ui.painter().text(
         egui::pos2(rect.right() - 54.0, rect.center().y),
         Align2::RIGHT_CENTER,
-        fmt_time(tr.secs),
+        if crate::stream::is_radio(&tr.rel) { t("CANLI", "LIVE").to_string() } else { fmt_time(tr.secs) },
         FontId::proportional(12.5),
         TEXT2,
     );
@@ -1986,7 +1991,7 @@ fn now_playing(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
         ui.vertical_centered(|ui| info(ui, app, acts));
         if let Some(l) = &lyrics {
             ui.add_space(14.0);
-            lyrics_panel(ui, app, l);
+            ui.vertical_centered(|ui| lyrics_panel(ui, app, l));
         }
     }
 }
