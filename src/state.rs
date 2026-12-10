@@ -92,6 +92,12 @@ pub struct Saved {
     pub radios: Vec<Radio>,
     /// "İndi oxunur" ekranında sözləri göstər
     pub show_lyrics: bool,
+    /// Telefondan idarə (yerli şəbəkə)
+    pub remote_on: bool,
+    /// Cütləşmə kodu (6 rəqəm)
+    pub remote_pin: String,
+    /// Cütləşmiş telefonların açarları
+    pub remote_tokens: Vec<String>,
 }
 
 impl Default for Saved {
@@ -132,6 +138,9 @@ impl Default for Saved {
                 },
             ],
             show_lyrics: true,
+            remote_on: false,
+            remote_pin: String::new(),
+            remote_tokens: Vec::new(),
         }
     }
 }

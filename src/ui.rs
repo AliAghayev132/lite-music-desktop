@@ -1937,6 +1937,10 @@ fn now_playing(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
             app.go_back();
         }
         section(ui, t("İndi oxunur", "Now playing"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(clock_now()).size(15.0).color(TEXT2).monospace());
+        });
     });
     let Some(rel) = app.current.clone() else {
         return empty(ui, t("Oynatmaq üçün mahnı seç", "Pick a song to play"));
@@ -3193,6 +3197,8 @@ fn settings_body(ui: &mut Ui, app: &mut App) {
     }
     sound_settings(ui, app);
     ui.add_space(18.0);
+    remote_settings(ui, app);
+    ui.add_space(18.0);
     hotkey_settings(ui, app);
     ui.add_space(18.0);
     section(ui, t("Proqramın içində", "Inside the app"));
@@ -3224,6 +3230,63 @@ fn settings_body(ui: &mut Ui, app: &mut App) {
         .color(TEXT2)
         .size(12.0),
     );
+}
+
+/// Telefondan idarə: açıq/bağlı, cütləşmə kodu, ünvan.
+fn remote_settings(ui: &mut Ui, app: &mut App) {
+    section(ui, t("Telefondan idarə", "Phone remote"));
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(t(
+            "Eyni Wi-Fi-dakı telefonda Lite Music → kompüter ikonu. Yalnız yerli şəbəkə.",
+            "On a phone on the same Wi-Fi: Lite Music → computer icon. Local network only.",
+        ))
+        .color(TEXT2)
+        .size(12.5),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if chip(ui, t("Açıq", "On"), app.s.remote_on).clicked() && !app.s.remote_on {
+            app.set_remote(true);
+        }
+        if chip(ui, t("Bağlı", "Off"), !app.s.remote_on).clicked() && app.s.remote_on {
+            app.set_remote(false);
+        }
+    });
+    if let Some(e) = &app.remote_err {
+        ui.label(RichText::new(format!("⚠ {} ({e})", t("Server açılmadı", "Couldn't start the server"))).color(DANGER).size(12.5));
+    }
+    let Some(r) = &app.remote else { return };
+    let port = r.port;
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("Cütləşmə kodu:", "Pairing code:")).size(13.5));
+        let pin = &app.s.remote_pin;
+        ui.label(
+            RichText::new(format!("{} {}", &pin[..3.min(pin.len())], &pin[3.min(pin.len())..]))
+                .font(FontId::monospace(22.0))
+                .color(ACCENT),
+        );
+        if ui.small_button(t("Yeni kod", "New code")).clicked() {
+            app.new_remote_pin();
+        }
+    });
+    let ip = crate::remote::local_ip().map(|i| i.to_string()).unwrap_or_else(|| "?".into());
+    ui.label(
+        RichText::new(format!(
+            "{}: {}  ·  {}: {ip}:{port}  ·  {}: {}",
+            t("Ad", "Name"),
+            crate::remote::host_name(),
+            t("Ünvan", "Address"),
+            t("Telefonlar", "Phones"),
+            app.s.remote_tokens.len()
+        ))
+        .color(TEXT2)
+        .size(12.5),
+    );
+    if !app.s.remote_tokens.is_empty() && ui.small_button(t("Bütün telefonları ayır", "Unpair all phones")).clicked() {
+        app.forget_phones();
+    }
 }
 
 /// Səs: normallaşdırma, fasiləsiz keçid, sözlər, çıxış cihazı.
@@ -3477,6 +3540,51 @@ fn hotkey_settings(ui: &mut Ui, app: &mut App) {
 // ------------------------------------------------------------ mini pleyer
 
 /// Hər proqramın üstündə, ekranın yuxarı ortasında kiçik pleyer (qlobal qısayol ilə açılır).
+/// İndiki yerli saat (SS:DD). Ayrıca kitabxana olmadan: OS-dan yerli vaxt fərqi alınır.
+fn clock_now() -> String {
+    let secs = crate::library::now_secs() as i64 + local_offset_secs();
+    let m = secs.div_euclid(60);
+    format!("{:02}:{:02}", m.div_euclid(60).rem_euclid(24), m.rem_euclid(60))
+}
+
+#[cfg(windows)]
+fn local_offset_secs() -> i64 {
+    #[repr(C)]
+    struct St { y: u16, mo: u16, dw: u16, d: u16, h: u16, mi: u16, s: u16, ms: u16 }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(t: *mut St);
+        fn GetSystemTime(t: *mut St);
+    }
+    let mut l = St { y: 0, mo: 0, dw: 0, d: 0, h: 0, mi: 0, s: 0, ms: 0 };
+    let mut u = St { y: 0, mo: 0, dw: 0, d: 0, h: 0, mi: 0, s: 0, ms: 0 };
+    // SAFETY: sadə strukturlar
+    unsafe {
+        GetLocalTime(&mut l);
+        GetSystemTime(&mut u);
+    }
+    let mins = |t: &St| (t.d as i64) * 1440 + (t.h as i64) * 60 + t.mi as i64;
+    let mut d = mins(&l) - mins(&u);
+    // ay sərhədi
+    if d > 720 { d -= 1440 * ((d + 720) / 1440); }
+    if d < -720 { d += 1440 * ((-d + 720) / 1440); }
+    d * 60
+}
+
+#[cfg(unix)]
+fn local_offset_secs() -> i64 {
+    #[repr(C)]
+    struct Tm { sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32, gmtoff: std::ffi::c_long, zone: *const std::ffi::c_char }
+    unsafe extern "C" {
+        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    let now = crate::library::now_secs() as i64;
+    let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+    // SAFETY: localtime_r yalnız tm-ə yazır
+    let ok = unsafe { !localtime_r(&now, tm.as_mut_ptr()).is_null() };
+    if ok { unsafe { tm.assume_init().gmtoff as i64 } } else { 0 }
+}
+
 fn is_radio_cur(app: &App) -> bool {
     app.current.as_deref().map(crate::stream::is_radio).unwrap_or(false)
 }

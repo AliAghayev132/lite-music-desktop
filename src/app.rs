@@ -140,6 +140,9 @@ pub struct App {
     pub online_tab: u8,
     /// Yeni radio formu (ad, link)
     pub radio_form: (String, String),
+    /// Telefondan idarə serveri (Ayarlarda açılır)
+    pub remote: Option<crate::remote::Remote>,
+    pub remote_err: Option<String>,
     /// Windows tapşırıq panelindəki əvvəlki/oynat/növbəti düymələri
     taskbar: Option<crate::taskbar::Taskbar>,
     pub hotkeys: Option<Hotkeys>,
@@ -263,6 +266,8 @@ impl App {
             watcher: None,
             fs_changed: Arc::new(Mutex::new(None)),
             taskbar: make_taskbar(cc),
+            remote: None,
+            remote_err: None,
             hotkeys: Hotkeys::new(&ctx),
             mini: false,
             mini_list: false,
@@ -276,6 +281,9 @@ impl App {
         app.rebuild_online();
         app.apply_hotkeys();
         app.watch_dir();
+        if app.s.remote_on {
+            app.set_remote(true);
+        }
         app.rescan();
         // Son mahnını bərpa et (pauzada, qaldığı yerdən)
         if let Some(rel) = app.s.queue.get(app.s.queue_pos).cloned() {
@@ -1357,6 +1365,128 @@ impl App {
         self.notify(format!("{n} {}", crate::i18n::t("mahnı idxal olundu", "songs imported")));
     }
 
+    // ------------------------------------------------------------ telefondan idarə
+
+    pub fn set_remote(&mut self, on: bool) {
+        self.remote = None;
+        self.remote_err = None;
+        self.s.remote_on = on;
+        self.mark_dirty();
+        if !on {
+            return;
+        }
+        if self.s.remote_pin.len() != 6 {
+            self.s.remote_pin = crate::remote::new_pin();
+        }
+        match crate::remote::Remote::start(self.s.remote_pin.clone(), self.s.remote_tokens.clone(), self.art.ctx.clone()) {
+            Ok(r) => self.remote = Some(r),
+            Err(e) => self.remote_err = Some(e),
+        }
+    }
+
+    pub fn new_remote_pin(&mut self) {
+        self.s.remote_pin = crate::remote::new_pin();
+        if let Some(r) = &self.remote {
+            r.set_pin(self.s.remote_pin.clone());
+        }
+        self.mark_dirty();
+    }
+
+    pub fn forget_phones(&mut self) {
+        self.s.remote_tokens.clear();
+        if let Some(r) = &self.remote {
+            r.clear_tokens();
+        }
+        self.mark_dirty();
+    }
+
+    fn poll_remote(&mut self) {
+        let Some(r) = &self.remote else { return };
+        let paired = r.take_paired();
+        let jobs: Vec<crate::remote::Job> = r.rx.try_iter().collect();
+        if let Some(t) = paired {
+            self.s.remote_tokens = t;
+            self.mark_dirty();
+            self.notify(crate::i18n::t("Telefon qoşuldu", "Phone paired").into());
+        }
+        for job in jobs {
+            let resp = self.remote_reply(job.req);
+            let _ = job.reply.send(resp);
+        }
+    }
+
+    fn remote_reply(&mut self, req: crate::remote::Req) -> crate::remote::Resp {
+        use crate::remote::{Cmd, Req, Resp};
+        use serde_json::json;
+        let tr_json = |t: &Track| json!({"r": t.rel, "t": t.title, "a": t.artist, "al": t.album, "d": t.secs.round()});
+        match req {
+            Req::State => {
+                let t = self.current.as_deref().and_then(|r| self.track(r)).cloned();
+                Resp::Json(
+                    json!({
+                        "name": crate::remote::host_name(),
+                        "track": t.as_ref().map(tr_json),
+                        "playing": self.engine.is_playing(),
+                        "loading": self.stream_loading(),
+                        "pos": (self.engine.position() * 10.0).round() / 10.0,
+                        "dur": self.duration().round(),
+                        "vol": self.s.volume,
+                        "muted": self.s.muted,
+                        "shuffle": self.s.shuffle,
+                        "repeat": match self.s.repeat { Repeat::Off => 0, Repeat::All => 1, Repeat::One => 2 },
+                        "qpos": self.s.queue_pos,
+                        "qlen": self.s.queue.len(),
+                        "lib": self.tracks.len(),
+                        "live": self.current.as_deref().map(crate::stream::is_radio).unwrap_or(false),
+                    })
+                    .to_string(),
+                )
+            }
+            Req::Tracks => Resp::Json(serde_json::Value::Array(self.tracks.iter().map(tr_json).collect()).to_string()),
+            Req::Queue => Resp::Json(
+                serde_json::Value::Array(
+                    self.s
+                        .queue
+                        .iter()
+                        .map(|r| match self.track(r) {
+                            Some(t) => tr_json(t),
+                            None => json!({"r": r, "t": r, "a": "", "al": "", "d": 0}),
+                        })
+                        .collect(),
+                )
+                .to_string(),
+            ),
+            Req::Art(rel) => Resp::Art(
+                self.by_rel
+                    .get(&rel)
+                    .map(|&i| (self.tracks[i].clone(), self.s.music_dir.clone())),
+            ),
+            Req::Cmd(c) => {
+                match c {
+                    Cmd::Toggle => self.toggle(),
+                    Cmd::Next => self.next(false),
+                    Cmd::Prev => self.prev(),
+                    Cmd::Seek { v } => self.engine.seek(v),
+                    Cmd::Vol { v } => self.set_volume(v),
+                    Cmd::Mute => self.toggle_mute(),
+                    Cmd::Shuffle => self.toggle_shuffle(),
+                    Cmd::Repeat => self.cycle_repeat(),
+                    Cmd::Play { rels, i } => {
+                        let rels: Vec<String> = rels.into_iter().filter(|r| self.track(r).is_some()).collect();
+                        self.play_list(rels, i);
+                    }
+                    Cmd::Jump { i } => {
+                        if i < self.s.queue.len() {
+                            self.jump(i);
+                        }
+                    }
+                }
+                self.art.ctx.request_repaint();
+                Resp::Json("{\"ok\":true}".into())
+            }
+        }
+    }
+
     // ------------------------------------------------------------ qlobal qısayollar, mini pleyer
 
     pub fn apply_hotkeys(&mut self) {
@@ -1545,6 +1675,7 @@ impl App {
         self.poll_stream();
         self.poll_radio();
         self.poll_gain();
+        self.poll_remote();
         if let Some(tb) = &self.taskbar {
             tb.set_playing(self.engine.is_playing());
             for e in tb.poll() {
@@ -1911,6 +2042,25 @@ impl Art {
             }
         }
     }
+}
+
+/// Telefon üçün albom şəkli (JPEG baytları). Disk keşindən gəlir, yoxdursa hazırlanıb yazılır.
+pub fn art_jpeg(t: &Track, root: &Path, size: u32) -> Option<Vec<u8>> {
+    let dir = crate::state::data_dir().join("thumbs");
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!("{:016x}-{size}", fnv(&format!("remote|{}|{}|{}", t.rel, t.size, t.mtime)));
+    let file = dir.join(format!("{name}.jpg"));
+    if let Ok(b) = std::fs::read(&file) {
+        return Some(b);
+    }
+    let r = ArtReq {
+        key: String::new(),
+        path: t.path(root),
+        size,
+        disk: Some(name),
+    };
+    load_art(&r, &dir)?;
+    std::fs::read(&file).ok()
 }
 
 fn thumb_dir() -> PathBuf {

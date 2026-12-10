@@ -13,6 +13,7 @@ mod lyrics;
 mod media;
 mod memory;
 mod player;
+mod remote;
 mod state;
 mod stream;
 mod taskbar;
