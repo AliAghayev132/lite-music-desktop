@@ -27,6 +27,7 @@ Faylları pəncərəyə sürüşdürüb buraxanda da həmin qovluğa köçürül
 - **Ağıllı siyahılar**: ən çox dinlənən, son əlavə olunan, heç dinlənməyən
 - **İnternet radiosu**, M3U idxal/ixrac, uzun fayllarda qaldığın yerdən davam
 - Windows tapşırıq panelində əvvəlki / oynat / növbəti düymələri
+- **Telefondan idarə**: eyni Wi-Fi-da Android Lite Music ilə (Ayarlar → Telefondan idarə, 6 rəqəmli kodla cütləşmə)
 - Klaviatura media düymələri və OS-un "indi oxunur" paneli (Windows, macOS, Linux/MPRIS)
 - Mahnı məlumatlarını redaktə: ad, ifaçı, albom, nömrə, üz qabığı (sağ klik → Məlumatları redaktə et)
 - Pəncərəni bağlayanda musiqi arxa planda çalmağa davam edir — sağ aşağıdakı ikondan (tray) açılır və ya tam bağlanır (Windows, macOS)
