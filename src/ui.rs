@@ -3627,14 +3627,18 @@ fn mini_ui(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     ui.painter().rect_stroke(full, 0.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
 
     // Açılanda fokus al; fokus başqa yerə keçəndə (kənara klik) bağlan
+    // İlk ~1.2 s: Windows fokusu bəzən qısa müddətə verib geri alır (qısayolu basdığın
+    // proqram). Bu vaxt fokus itsə bağlanmırıq, sadəcə yenidən istəyirik.
     let focused = ctx.input(|i| i.viewport().focused);
+    let young = app.mini_opened.map(|t| t.elapsed() < Duration::from_millis(1200)).unwrap_or(false);
     if focused == Some(true) {
         app.mini_focused = true;
-    } else if app.mini_opened.map(|t| t.elapsed() < Duration::from_millis(800)).unwrap_or(false) {
+    } else if young {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
     let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-    if esc || (focused == Some(false) && app.mini_focused) {
+    if esc || (focused == Some(false) && app.mini_focused && !young) {
         app.mini = false;
         return;
     }

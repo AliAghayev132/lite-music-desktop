@@ -225,6 +225,29 @@ fn key_code(name: &str) -> Option<Code> {
         .map(|k| k.1)
 }
 
+/// Düymə hazırda basılıdırmı (yalnız Windows; digərlərində false).
+#[cfg(windows)]
+fn key_down(c: Code) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vk: i32) -> i16;
+    }
+    let vk = match key_name(c) {
+        Some(n) if n.len() == 1 && n.as_bytes()[0].is_ascii_alphanumeric() => n.as_bytes()[0] as i32,
+        Some(n) if n.starts_with('F') && n.len() > 1 => match n[1..].parse::<i32>() {
+            Ok(i) if (1..=12).contains(&i) => 0x6F + i,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn key_down(_: Code) -> bool {
+    false
+}
+
 /// Ayarlarda yeni qısayolu yazmaq üçün: egui düyməsi + modifikatorlar → addım.
 pub fn step_from_egui(key: egui::Key, m: egui::Modifiers) -> Option<Step> {
     let code = KEYS.iter().find(|k| k.2 == key)?.1;
@@ -398,6 +421,12 @@ impl Hotkeys {
                 out.push(*a);
             }
             if let Some(list) = self.chords.get(&id).cloned() {
+                // İkinci düymə artıq basılıdırsa (çox tez basılıb), gözləmədən işə sal
+                if let Some(a) = list.iter().find(|(_, second, _)| key_down(second.key)).map(|x| x.2) {
+                    self.clear_pending();
+                    out.push(a);
+                    continue;
+                }
                 self.start_chord(list);
             }
         }

@@ -1068,17 +1068,30 @@ impl App {
         self.update_media();
     }
 
-    /// Növbəti onlayn mahnının linkini əvvəlcədən al (keçid gözləməsin).
+    /// Növbəti bir neçə onlayn mahnının linkini əvvəlcədən al (keçid gözləməsin).
+    /// Hamısı bir yt-dlp çağırışında alınır.
     fn prefetch_next(&mut self) {
-        let Some(rel) = self.s.queue.get(self.s.queue_pos + 1).cloned() else { return };
-        let Some(id) = crate::stream::video_id(&rel).map(String::from) else { return };
-        if self.cached_url(&id).is_some() || !self.url_pending.insert(id.clone()) {
+        let from = self.s.queue_pos + 1;
+        let ids: Vec<String> = self
+            .s
+            .queue
+            .iter()
+            .skip(from)
+            .take(6)
+            .filter_map(|r| crate::stream::video_id(r).map(String::from))
+            .filter(|id| self.cached_url(id).is_none() && !self.url_pending.contains(id))
+            .collect();
+        if ids.is_empty() {
             return;
+        }
+        for id in &ids {
+            self.url_pending.insert(id.clone());
         }
         let tx = self.url_tx.clone();
         std::thread::spawn(move || {
-            let r = crate::stream::resolve(&id);
-            let _ = tx.send((id, r));
+            for r in crate::stream::resolve_many(&ids) {
+                let _ = tx.send(r);
+            }
         });
     }
 
@@ -1689,6 +1702,11 @@ impl App {
         let acts = self.hotkeys.as_mut().map(|h| h.poll()).unwrap_or_default();
         for a in acts {
             self.do_action(a, ctx);
+        }
+        if self.mini && self.hidden {
+            // Əsas pəncərə tray-dədirsə, eframe onu çəkmir və içindəki mini pəncərə də
+            // yenilənmir — hər kadrda çəkilişi xüsusi istə ki, mini pleyer itməsin/donmasın.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
         if let Some(until) = self.hotkeys.as_ref().and_then(|h| h.pending_until()) {
             ctx.request_repaint_after(until.saturating_duration_since(Instant::now()) + Duration::from_millis(20));

@@ -21,6 +21,8 @@ pub struct Engine {
     device: Option<String>,
     /// Fasiləsiz keçid: növbəti mahnı artıq oyunçunun növbəsindədir
     preloaded: bool,
+    /// Onlayn mahnı: geri/irəli keçid üçün endirmənin bir oxuyucusu saxlanılır
+    stream: Option<crate::stream::HttpStream>,
 }
 
 /// Sistemdəki səs çıxışlarının adları.
@@ -49,6 +51,7 @@ impl Engine {
             gain: 1.0,
             device: None,
             preloaded: false,
+            stream: None,
         }
     }
 
@@ -96,6 +99,7 @@ impl Engine {
     }
 
     pub fn load(&mut self, path: &Path, start: f64, play: bool) -> Result<(), String> {
+        self.stream = None;
         let dec = open_file(path)?;
         self.start(dec, start, play)
     }
@@ -129,6 +133,7 @@ impl Engine {
 
     /// İnternet radiosu: sonu olmayan axın (geri/irəli çəkmək olmur).
     pub fn load_radio(&mut self, s: crate::stream::RadioStream, hint: Option<&str>) -> Result<(), String> {
+        self.stream = None;
         let mut b = DecoderBuilder::new().with_data(s).with_seekable(false);
         if let Some(h) = hint {
             b = b.with_hint(h);
@@ -138,22 +143,27 @@ impl Engine {
     }
 
     /// Onlayn mahnı: arxa axında endirilən M4A axını (diskə yazılmır).
+    ///
+    /// Dekoder "irəli-geri keçilməz" axın kimi qurulur: belə olanda Symphonia yalnız başlığı
+    /// oxuyub dərhal çalmağa başlayır. "Keçilən" qurulsa, YouTube-un fraqmentli M4A faylının
+    /// bütün hissələrini gəzir — yəni mahnı tam endirilənə qədər səs çıxmır.
+    /// Geri/irəli keçid üçün dekoder eyni (yaddaşdakı) endirmə üzərində yenidən qurulur.
     pub fn load_stream(
         &mut self,
         s: crate::stream::HttpStream,
         start: f64,
         play: bool,
     ) -> Result<(), String> {
-        let len = s.len();
-        let dec = DecoderBuilder::new()
-            .with_data(s)
-            .with_byte_len(len)
-            .with_hint("m4a")
-            .with_mime_type("audio/mp4")
-            .with_seekable(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-        self.start(dec, start, play)
+        self.stream = None;
+        let keep = s.reopen();
+        let dec = match stream_decoder(s, false) {
+            Ok(d) => d,
+            // Başlığı sonda olan nadir fayllar: köhnə üsul (tam endirmə gözlənilir)
+            Err(_) => stream_decoder(keep.reopen(), true)?,
+        };
+        self.start(dec, start, play)?;
+        self.stream = Some(keep);
+        Ok(())
     }
 
     fn start<R>(&mut self, dec: rodio::Decoder<R>, start: f64, play: bool) -> Result<(), String>
@@ -204,6 +214,7 @@ impl Engine {
                 .unwrap_or(false)
     }
     pub fn stop(&mut self) {
+        self.stream = None;
         if let Some(p) = &self.player {
             p.clear();
         }
@@ -211,6 +222,13 @@ impl Engine {
         self.preloaded = false;
     }
     pub fn seek(&mut self, secs: f64) {
+        if let Some(h) = &self.stream {
+            let playing = self.is_playing();
+            if let Ok(dec) = stream_decoder(h.reopen(), false) {
+                let _ = self.start(dec, secs.max(0.0), playing);
+            }
+            return;
+        }
         if let Some(p) = &self.player {
             let _ = p.try_seek(Duration::from_secs_f64(secs.max(0.0)));
         }
@@ -255,4 +273,19 @@ fn open_file(path: &Path) -> Result<rodio::Decoder<BufReader<File>>, String> {
         b = b.with_hint(&ext.to_ascii_lowercase());
     }
     b.build().map_err(|e| e.to_string())
+}
+
+fn stream_decoder(
+    s: crate::stream::HttpStream,
+    seekable: bool,
+) -> Result<rodio::Decoder<crate::stream::HttpStream>, String> {
+    let len = s.len();
+    DecoderBuilder::new()
+        .with_data(s)
+        .with_byte_len(len)
+        .with_hint("m4a")
+        .with_mime_type("audio/mp4")
+        .with_seekable(seekable)
+        .build()
+        .map_err(|e| e.to_string())
 }

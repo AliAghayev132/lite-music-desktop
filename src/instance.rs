@@ -26,13 +26,22 @@ pub fn acquire() -> bool {
             *LISTENER.lock().unwrap() = Some(l);
             true
         }
-        Err(_) => !signal_existing(),
+        Err(e) => {
+            if signal_existing() {
+                false
+            } else {
+                // Port tutulub, amma cavab verən Lite Music yoxdur (donub və ya başqa proqram):
+                // səssizcə çıxmaq əvəzinə adi qaydada açılırıq.
+                crate::applog::line(&format!("tək nüsxə portu: {e}; köhnə nüsxə cavab vermədi, yenə açılır"));
+                true
+            }
+        }
     }
 }
 
 fn signal_existing() -> bool {
     let Ok(mut s) = TcpStream::connect_timeout(&addr(), Duration::from_millis(500)) else { return false };
-    let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = s.set_read_timeout(Some(Duration::from_millis(3500)));
     if s.write_all(HELLO).is_err() {
         return false;
     }
@@ -50,9 +59,17 @@ pub fn listen(ctx: eframe::egui::Context) -> Arc<AtomicBool> {
                 let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
                 let mut buf = [0u8; 15];
                 if s.read_exact(&mut buf).is_ok() && buf == HELLO {
-                    let _ = s.write_all(ACK);
                     flag.store(true, Ordering::SeqCst);
                     ctx.request_repaint();
+                    // Yalnız pəncərə həqiqətən siqnalı götürəndə təsdiq et: proqram donubsa,
+                    // yeni nüsxə gözləyib boş yerə çıxmasın.
+                    let t = std::time::Instant::now();
+                    while flag.load(Ordering::SeqCst) && t.elapsed() < Duration::from_millis(3000) {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    if !flag.load(Ordering::SeqCst) {
+                        let _ = s.write_all(ACK);
+                    }
                 }
             }
         });

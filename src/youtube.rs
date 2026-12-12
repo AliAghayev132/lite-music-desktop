@@ -248,10 +248,13 @@ pub fn ensure_tools(msg: &dyn Fn(&str)) -> Result<Tools, String> {
         let b = fetch(&url, &|d, t| msg(&format!("yt-dlp {} / {}", mb(d), mb(t))))?;
         write_exec(&ytdlp, &b)?;
     } else if stale(&dir.join("yt-dlp.checked")) {
-        // YouTube tez-tez dəyişir: həftədə bir dəfə yt-dlp-ni yenilə
-        msg("yt-dlp update…");
-        let _ = hidden(Command::new(&ytdlp).arg("-U")).output();
+        // YouTube tez-tez dəyişir: həftədə bir dəfə yt-dlp-ni yenilə — arxa planda,
+        // mahnının başlamasını gözlətmədən
         let _ = std::fs::write(dir.join("yt-dlp.checked"), b"");
+        let y = ytdlp.clone();
+        std::thread::spawn(move || {
+            let _ = hidden(Command::new(&y).arg("-U")).output();
+        });
     }
     // YouTube indi JS mühərriki tələb edir — Deno (tək fayl)
     let deno_path = dir.join(exe("deno"));

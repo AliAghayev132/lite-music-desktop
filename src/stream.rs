@@ -132,6 +132,41 @@ pub fn resolve(id: &str) -> Result<String, String> {
         .ok_or_else(|| crate::i18n::t("Səs linki tapılmadı", "No audio link found").into())
 }
 
+/// Bir neçə mahnının linkini bir yt-dlp çağırışında al (hər işə salma Windows-da 1-3 s çəkir).
+pub fn resolve_many(ids: &[String]) -> Vec<(String, Result<String, String>)> {
+    let run = || -> Result<std::collections::HashMap<String, String>, String> {
+        let tools = crate::youtube::ensure_tools(&|_| {})?;
+        let out = crate::youtube::ytdlp(&tools)
+            .args([
+                "-f",
+                "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+                "--no-playlist",
+                "--ignore-errors",
+                "--encoding",
+                "utf-8",
+                "-O",
+                "%(id)s %(url)s",
+            ])
+            .args(ids.iter().map(|id| watch_url(id)))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .filter(|(_, u)| u.starts_with("http"))
+            .map(|(id, u)| (id.to_string(), u.to_string()))
+            .collect())
+    };
+    match run() {
+        Ok(mut m) => ids
+            .iter()
+            .map(|id| (id.clone(), m.remove(id).ok_or_else(|| "no url".to_string())))
+            .collect(),
+        Err(e) => ids.iter().map(|id| (id.clone(), Err(e.clone()))).collect(),
+    }
+}
+
 fn last_error(stderr: &[u8]) -> String {
     let s = String::from_utf8_lossy(stderr);
     s.lines()
@@ -155,6 +190,8 @@ struct Shared {
     buf: Mutex<Buf>,
     cv: Condvar,
     cancel: AtomicBool,
+    /// Eyni endirməni oxuyan HttpStream sayı (sonuncu bağlananda endirmə dayanır)
+    handles: std::sync::atomic::AtomicUsize,
 }
 
 /// Arxa axında endirilən səs faylı; `Read + Seek` kimi dekoderə verilir.
@@ -180,6 +217,7 @@ impl HttpStream {
             }),
             cv: Condvar::new(),
             cancel: AtomicBool::new(false),
+            handles: std::sync::atomic::AtomicUsize::new(1),
         });
         let s = shared.clone();
         let url = url.to_string();
@@ -193,6 +231,17 @@ impl HttpStream {
 
     pub fn len(&self) -> u64 {
         self.len
+    }
+
+    /// Eyni endirmənin yeni oxuyucusu (başdan). Geri/irəli keçid üçün dekoder yenidən qurulur,
+    /// artıq endirilmiş hissə yenidən endirilmir.
+    pub fn reopen(&self) -> HttpStream {
+        self.shared.handles.fetch_add(1, Ordering::SeqCst);
+        HttpStream {
+            shared: self.shared.clone(),
+            len: self.len,
+            pos: 0,
+        }
     }
 }
 
@@ -316,8 +365,10 @@ impl Seek for HttpStream {
 
 impl Drop for HttpStream {
     fn drop(&mut self) {
-        self.shared.cancel.store(true, Ordering::Relaxed);
-        self.shared.cv.notify_all();
+        if self.shared.handles.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.shared.cancel.store(true, Ordering::Relaxed);
+            self.shared.cv.notify_all();
+        }
     }
 }
 
@@ -494,6 +545,11 @@ mod tests {
 
     /// Range dəstəkləyən kiçik test serveri.
     fn serve(body: Vec<u8>) -> String {
+        serve_slow(body, 0)
+    }
+
+    /// Hər sorğuya `delay_ms` gecikmə (yavaş şəbəkə).
+    fn serve_slow(body: Vec<u8>, delay_ms: u64) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -501,6 +557,7 @@ mod tests {
                 let Ok(mut s) = s else { continue };
                 let body = body.clone();
                 std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
                     let mut req = [0u8; 4096];
                     let n = s.read(&mut req).unwrap_or(0);
                     let req = String::from_utf8_lossy(&req[..n]).to_lowercase();
@@ -615,5 +672,61 @@ mod tests {
         dec.try_seek(Duration::from_secs(120)).unwrap();
         let n = (&mut dec).take(44100).count();
         assert!(n > 1000, "after seek decoded {n} samples");
+    }
+
+    #[test]
+    #[ignore]
+    fn startup_time_fragmented() {
+        for f in ["/tmp/lmtest/frag.m4a", "/tmp/lmtest/stream-test.m4a", "/tmp/lmtest/plain.m4a"] {
+            let Ok(body) = std::fs::read(f) else { continue };
+            for seekable in [true, false] {
+                let url = serve_slow(body.clone(), 700);
+                let t = std::time::Instant::now();
+                let s = HttpStream::open(&url).unwrap();
+                let len = s.len();
+                let d = rodio::decoder::DecoderBuilder::new()
+                    .with_data(s)
+                    .with_byte_len(len)
+                    .with_hint("m4a")
+                    .with_seekable(seekable)
+                    .build();
+                println!("{f} seekable={seekable}: {:?} ok={}", t.elapsed(), d.is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn fragmented_m4a_starts_early_and_seeks_by_reopen() {
+        use rodio::Source;
+        let Ok(body) = std::fs::read("/tmp/lmtest/frag.m4a") else { return };
+        // Hər sorğu 300 ms: tam fayl ~4 sorğudur
+        let url = serve_slow(body, 300);
+        let t = std::time::Instant::now();
+        let s = HttpStream::open(&url).unwrap();
+        let keep = s.reopen();
+        let dec = rodio::decoder::DecoderBuilder::new()
+            .with_data(s)
+            .with_byte_len(keep.len())
+            .with_hint("m4a")
+            .with_seekable(false)
+            .build()
+            .unwrap();
+        let first: Vec<_> = dec.take(4410).collect();
+        assert_eq!(first.len(), 4410);
+        // Yalnız ilk hissə endirilib dekoder başlamalıdır (tam fayl üçün ~1.2 s+ lazım olardı)
+        assert!(t.elapsed() < Duration::from_millis(900), "{:?}", t.elapsed());
+        // irəli keçid, sonra geri — hər dəfə yeni dekoder eyni endirmə üzərində
+        for secs in [180u64, 30, 200, 5] {
+            let mut d = rodio::decoder::DecoderBuilder::new()
+                .with_data(keep.reopen())
+                .with_byte_len(keep.len())
+                .with_hint("m4a")
+                .with_seekable(false)
+                .build()
+                .unwrap();
+            d.try_seek(Duration::from_secs(secs)).unwrap();
+            let n = d.by_ref().take(44100).count();
+            assert_eq!(n, 44100, "seek {secs}");
+        }
     }
 }

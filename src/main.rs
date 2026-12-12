@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod applog;
 mod eq;
 mod fonts;
 mod hotkeys;
@@ -24,7 +25,10 @@ mod youtube;
 
 fn main() -> eframe::Result {
     // Artıq açıqdırsa, o pəncərəni önə çıxar və çıx
+    applog::init();
+    applog::line("start");
     if !instance::acquire() {
+        applog::line("artıq açıq nüsxə önə çıxarıldı, çıxılır");
         return Ok(());
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
@@ -44,10 +48,23 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
+    let r = eframe::run_native(
         "Lite Music",
         opts,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-    )
+    );
+    match &r {
+        Ok(()) => applog::line("çıxış"),
+        Err(e) => {
+            applog::line(&format!("pəncərə açılmadı: {e}"));
+            applog::fatal(&format!(
+                "Lite Music pəncərəni aça bilmədi.\n\n{e}\n\n\
+                 Çox vaxt səbəb köhnə və ya quraşdırılmamış video kart drayveridir (OpenGL 2+ lazımdır). \
+                 Video kart drayverini yeniləyin.\n\nLog: {}",
+                applog::path().display()
+            ));
+        }
+    }
+    r
 }
 
