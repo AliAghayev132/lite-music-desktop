@@ -215,8 +215,11 @@ mod imp {
                 return 0;
             }
         }
+        // try_borrow: düymə əlavə edəndə/yeniləyəndə Windows bu pəncərəyə dərhal mesaj
+        // göndərir və vəziyyət həmin an artıq tutulmuş olur. Belə halda sadəcə keçirik —
+        // əvvəlki versiyada bu "RefCell already borrowed" çöküşü idi.
         STATE.with(|s| {
-            if let Some(st) = s.borrow_mut().as_mut() {
+            if let Some(st) = s.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
                 if msg == st.created_msg && msg != 0 {
                     // Explorer yenidən başlayanda da düymələri bərpa et
                     st.added = false;
@@ -336,7 +339,11 @@ mod imp {
                 };
                 SetWindowSubclass(hwnd, subclass, 0x4C4D, 0);
                 try_add(&mut st);
-                STATE.with(|s| *s.borrow_mut() = Some(st));
+                STATE.with(|s| {
+                    if let Ok(mut g) = s.try_borrow_mut() {
+                        *g = Some(st);
+                    }
+                });
             }
             Some(Taskbar { rx })
         }
@@ -344,7 +351,7 @@ mod imp {
         pub fn poll(&self) -> Vec<Ev> {
             // Düymələr hələ əlavə olunmayıbsa (pəncərə gec göründü) yenidən cəhd et
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Some(st) = s.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
                     try_add(st);
                 }
             });
@@ -353,7 +360,7 @@ mod imp {
 
         pub fn set_playing(&self, playing: bool) {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
+                if let Some(st) = s.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
                     if st.playing == playing {
                         return;
                     }

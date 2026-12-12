@@ -1,6 +1,6 @@
 [package]
 name = "lite-music"
-version = "1.0.9"
+version = "1.0.10"
 edition = "2021"
 description = "Lite Music — sadə, sürətli musiqi pleyeri (Windows, macOS, Linux)"
 license = "MIT"
