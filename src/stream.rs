@@ -132,11 +132,58 @@ pub fn resolve(id: &str) -> Result<String, String> {
         .ok_or_else(|| crate::i18n::t("Səs linki tapılmadı", "No audio link found").into())
 }
 
+/// Qabaqcadan alınmaqda olan linklər. Play basılanda link hələ alınırsa, ikinci yt-dlp
+/// prosesi başlatmaq əvəzinə həmin nəticə gözlənilir (paralel proseslər bir-birini yavaşladırdı).
+static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static READY: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static READY_CV: Condvar = Condvar::new();
+
+fn finish_pending(id: &str, url: Option<&str>) {
+    if let Ok(mut p) = PENDING.lock() {
+        p.retain(|x| x != id);
+    }
+    if let Ok(mut r) = READY.lock() {
+        if let Some(u) = url {
+            r.retain(|(x, _)| x != id);
+            r.push((id.to_string(), u.to_string()));
+            let n = r.len();
+            if n > 64 {
+                r.drain(..n - 64);
+            }
+        }
+    }
+    READY_CV.notify_all();
+}
+
+/// Bu mahnının linki qabaqcadan alınırsa, hazır olana qədər (ən çox `max`) gözlə.
+pub fn wait_prefetched(id: &str, max: Duration) -> Option<String> {
+    let t = std::time::Instant::now();
+    let mut r = READY.lock().ok()?;
+    loop {
+        if let Some((_, u)) = r.iter().find(|(x, _)| x == id) {
+            return Some(u.clone());
+        }
+        let pending = PENDING.lock().map(|p| p.iter().any(|x| x == id)).unwrap_or(false);
+        let left = max.checked_sub(t.elapsed())?;
+        if !pending {
+            return None;
+        }
+        r = READY_CV.wait_timeout(r, left.min(Duration::from_millis(250))).ok()?.0;
+    }
+}
+
 /// Bir neçə mahnının linkini bir yt-dlp çağırışında al (hər işə salma Windows-da 1-3 s çəkir).
-pub fn resolve_many(ids: &[String]) -> Vec<(String, Result<String, String>)> {
-    let run = || -> Result<std::collections::HashMap<String, String>, String> {
+/// yt-dlp onları sıra ilə həll edir; hər link hazır olan kimi `each` çağırılır — növbəti
+/// mahnı bütün dəstənin bitməsini gözləmir.
+pub fn resolve_many(ids: &[String], each: impl Fn(String, Result<String, String>)) {
+    use std::io::BufRead;
+    if let Ok(mut p) = PENDING.lock() {
+        p.extend(ids.iter().cloned());
+    }
+    let mut left: Vec<String> = ids.to_vec();
+    let run = |left: &mut Vec<String>| -> Result<(), String> {
         let tools = crate::youtube::ensure_tools(&|_| {})?;
-        let out = crate::youtube::ytdlp(&tools)
+        let mut child = crate::youtube::ytdlp(&tools)
             .args([
                 "-f",
                 "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
@@ -149,21 +196,28 @@ pub fn resolve_many(ids: &[String]) -> Vec<(String, Result<String, String>)> {
             ])
             .args(ids.iter().map(|id| watch_url(id)))
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.trim().split_once(' '))
-            .filter(|(_, u)| u.starts_with("http"))
-            .map(|(id, u)| (id.to_string(), u.to_string()))
-            .collect())
+        if let Some(out) = child.stdout.take() {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some((id, u)) = line.trim().split_once(' ') {
+                    if u.starts_with("http") {
+                        finish_pending(id, Some(u));
+                        left.retain(|x| x != id);
+                        each(id.to_string(), Ok(u.to_string()));
+                    }
+                }
+            }
+        }
+        let _ = child.wait();
+        Ok(())
     };
-    match run() {
-        Ok(mut m) => ids
-            .iter()
-            .map(|id| (id.clone(), m.remove(id).ok_or_else(|| "no url".to_string())))
-            .collect(),
-        Err(e) => ids.iter().map(|id| (id.clone(), Err(e.clone()))).collect(),
+    let err = run(&mut left).err().unwrap_or_else(|| "no url".into());
+    for id in left {
+        finish_pending(&id, None);
+        each(id, Err(err.clone()));
     }
 }
 

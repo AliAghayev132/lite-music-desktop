@@ -1032,6 +1032,13 @@ impl App {
                         return Ok(s);
                     }
                 }
+                // Link artıq qabaqcadan alınırsa — ikinci yt-dlp başlatma, onu gözlə
+                if let Some(u) = crate::stream::wait_prefetched(&id, Duration::from_secs(20)) {
+                    if let Ok(s) = HttpStream::open(&u) {
+                        let _ = utx.send((id.clone(), Ok(u)));
+                        return Ok(s);
+                    }
+                }
                 let u = crate::stream::resolve(&id)?;
                 let _ = utx.send((id.clone(), Ok(u.clone())));
                 HttpStream::open(&u)
@@ -1088,10 +1095,12 @@ impl App {
             self.url_pending.insert(id.clone());
         }
         let tx = self.url_tx.clone();
+        let ctx = self.art.ctx.clone();
         std::thread::spawn(move || {
-            for r in crate::stream::resolve_many(&ids) {
-                let _ = tx.send(r);
-            }
+            crate::stream::resolve_many(&ids, |id, r| {
+                let _ = tx.send((id, r));
+                ctx.request_repaint();
+            });
         });
     }
 

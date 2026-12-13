@@ -248,13 +248,19 @@ pub fn ensure_tools(msg: &dyn Fn(&str)) -> Result<Tools, String> {
         let b = fetch(&url, &|d, t| msg(&format!("yt-dlp {} / {}", mb(d), mb(t))))?;
         write_exec(&ytdlp, &b)?;
     } else if stale(&dir.join("yt-dlp.checked")) {
+        for leftover in ["yt-dlp.exe.new", "yt-dlp.exe.old"] {
+            let _ = std::fs::remove_file(dir.join(leftover));
+        }
         // YouTube tez-tez dəyişir: həftədə bir dəfə yt-dlp-ni yenilə — arxa planda,
         // mahnının başlamasını gözlətmədən
-        let _ = std::fs::write(dir.join("yt-dlp.checked"), b"");
-        let y = ytdlp.clone();
-        std::thread::spawn(move || {
-            let _ = hidden(Command::new(&y).arg("-U")).output();
-        });
+        mark_checked(&dir.join("yt-dlp.checked"));
+        static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !UPDATING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let y = ytdlp.clone();
+            std::thread::spawn(move || {
+                let _ = hidden(Command::new(&y).arg("-U")).output();
+            });
+        }
     }
     // YouTube indi JS mühərriki tələb edir — Deno (tək fayl)
     let deno_path = dir.join(exe("deno"));
@@ -278,14 +284,33 @@ pub fn ensure_tools(msg: &dyn Fn(&str)) -> Result<Tools, String> {
     Ok(Tools { ytdlp, deno })
 }
 
+/// Son yoxlamadan 7 gün keçibmi. Vaxt faylın İÇİNDƏ saxlanılır: Windows boş faylı yenidən
+/// yazanda onun tarixini dəyişmir, ona görə əvvəlki versiyalar yt-dlp -U-nu hər mahnıda
+/// işə salırdı (həm gecikmə, həm də exe dəyişdirilərkən link alınmaması).
 fn stale(marker: &Path) -> bool {
-    match std::fs::metadata(marker).and_then(|m| m.modified()) {
-        Ok(t) => t.elapsed().map(|e| e.as_secs() > 7 * 86400).unwrap_or(true),
-        Err(_) => {
-            let _ = std::fs::write(marker, b"");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = std::fs::read_to_string(marker)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    match last {
+        Some(t) => now.saturating_sub(t) > 7 * 86400,
+        None => {
+            // Köhnə (boş) marker və ya yoxdur: indidən say, dərhal yeniləmə
+            let _ = std::fs::write(marker, now.to_string());
             false
         }
     }
+}
+
+fn mark_checked(marker: &Path) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(marker, now.to_string());
 }
 
 fn which(name: &str) -> Option<PathBuf> {
