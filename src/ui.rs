@@ -532,7 +532,7 @@ fn track_list(
     acts: &mut Vec<Act>,
 ) {
     let rels: Vec<String> = idx.iter().map(|&i| app.tracks[i].rel.clone()).collect();
-    let playing = app.engine.is_playing();
+    let playing = app.is_playing();
     let current = app.current.clone();
     egui::ScrollArea::vertical()
         .auto_shrink(false)
@@ -1425,7 +1425,7 @@ fn radio_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
     if rels.is_empty() {
         return empty(ui, t("Stansiya yoxdur — yuxarıdan əlavə et", "No stations — add one above"));
     }
-    let playing = app.engine.is_playing();
+    let playing = app.is_playing();
     let current = app.current.clone();
     let root = app.s.music_dir.clone();
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1593,7 +1593,7 @@ fn online_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
         }
     });
     ui.add_space(8.0);
-    let playing = app.engine.is_playing();
+    let playing = app.is_playing();
     let current = app.current.clone();
     let root = app.s.music_dir.clone();
     egui::ScrollArea::vertical()
@@ -1632,7 +1632,7 @@ fn playlist_list(ui: &mut Ui, app: &mut App, p: usize, rels_all: &[String], acts
         .iter()
         .map(|&(_, i)| app.tracks[i].rel.clone())
         .collect();
-    let playing = app.engine.is_playing();
+    let playing = app.is_playing();
     let current = app.current.clone();
     let root = app.s.music_dir.clone();
     egui::ScrollArea::vertical().auto_shrink(false).show_rows(
@@ -2363,7 +2363,7 @@ fn player_bar(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
                 ACCENT
             },
         );
-        let playing = app.engine.is_playing();
+        let playing = app.is_playing();
         icons::image(
             if playing { icons::PAUSE } else { icons::PLAY },
             20.0,
@@ -3687,7 +3687,7 @@ fn mini_ui(ui: &mut Ui, app: &mut App, acts: &mut Vec<Act>) {
     if small(ui, icons::PREV, 18.0, TEXT, "prev", t("Əvvəlki", "Previous")) {
         app.prev();
     }
-    let playing = app.engine.is_playing();
+    let playing = app.is_playing();
     if small(ui, if playing { icons::PAUSE } else { icons::PLAY }, 20.0, ACCENT, "play", t("Oynat / Pauza", "Play / Pause")) {
         app.toggle();
     }

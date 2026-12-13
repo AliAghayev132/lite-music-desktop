@@ -687,7 +687,7 @@ impl App {
             } else {
                 self.s.queue_pos = self.s.queue_pos.min(self.s.queue.len() - 1);
                 let rel = self.s.queue[self.s.queue_pos].clone();
-                let play = self.engine.is_playing();
+                let play = self.is_playing();
                 self.load(&rel, 0.0, play);
             }
         }
@@ -1000,6 +1000,35 @@ impl App {
     /// Onlayn mahnı hazırlanır (link alınır / ilk hissə endirilir).
     pub fn stream_loading(&self) -> bool {
         self.stream_job.is_some() || self.radio_job.is_some()
+    }
+
+    /// Düymə/OS/telefon üçün "oynayır" vəziyyəti: onlayn mahnı hələ hazırlanırsa və
+    /// hazır olanda çalacaqsa, artıq "oynayır" sayılır. Əks halda ▶ görünürdü, istifadəçi
+    /// (və ya Windows media idarəetməsi) ona basanda gözlənilən çalma ləğv olunurdu.
+    pub fn is_playing(&self) -> bool {
+        match &self.stream_job {
+            Some(j) => j.play,
+            None => self.engine.is_playing(),
+        }
+    }
+
+    /// Yalnız "oynat" (dayandırmır): media düyməsi Play, telefon və s.
+    pub fn play_on(&mut self) {
+        if let Some(j) = &mut self.stream_job {
+            j.play = true;
+        } else if !self.engine.is_playing() {
+            self.toggle();
+        }
+    }
+
+    /// Yalnız "dayandır".
+    pub fn pause_on(&mut self) {
+        if let Some(j) = &mut self.stream_job {
+            j.play = false;
+        } else {
+            self.engine.pause();
+        }
+        self.update_media();
     }
 
     fn cached_url(&self, id: &str) -> Option<String> {
@@ -1448,7 +1477,7 @@ impl App {
                     json!({
                         "name": crate::remote::host_name(),
                         "track": t.as_ref().map(tr_json),
-                        "playing": self.engine.is_playing(),
+                        "playing": self.is_playing(),
                         "loading": self.stream_loading(),
                         "pos": (self.engine.position() * 10.0).round() / 10.0,
                         "dur": self.duration().round(),
@@ -1599,7 +1628,7 @@ impl App {
     }
 
     pub fn update_media(&mut self) {
-        let playing = self.engine.is_playing();
+        let playing = self.is_playing();
         let pos = self.engine.position();
         let info = self
             .current
@@ -1681,7 +1710,7 @@ impl App {
             }
         }
         if self.tray.is_some() {
-            let playing = self.engine.is_playing();
+            let playing = self.is_playing();
             let tip = self.current.as_deref().and_then(|r| self.track(r)).map(|t| {
                 if t.artist.is_empty() { t.title.clone() } else { format!("{} — {}", t.title, t.artist) }
             });
@@ -1699,7 +1728,7 @@ impl App {
         self.poll_gain();
         self.poll_remote();
         if let Some(tb) = &self.taskbar {
-            tb.set_playing(self.engine.is_playing());
+            tb.set_playing(self.is_playing());
             for e in tb.poll() {
                 match e {
                     crate::taskbar::Ev::Prev => self.prev(),
@@ -1769,15 +1798,17 @@ impl App {
         if let Some(m) = &mut self.media {
             for ev in m.poll() {
                 match ev {
-                    crate::media::Ev::Toggle => self.toggle(),
+                    crate::media::Ev::Toggle => {
+                        crate::applog::line("media: Toggle");
+                        self.toggle()
+                    }
                     crate::media::Ev::Play => {
-                        if !self.engine.is_playing() {
-                            self.toggle()
-                        }
+                        crate::applog::line("media: Play");
+                        self.play_on()
                     }
                     crate::media::Ev::Pause => {
-                        self.engine.pause();
-                        self.update_media();
+                        crate::applog::line("media: Pause");
+                        self.pause_on()
                     }
                     crate::media::Ev::Next => self.next(false),
                     crate::media::Ev::Prev => self.prev(),
