@@ -1080,9 +1080,9 @@ impl App {
                         return Ok(s);
                     }
                 }
-                let u = crate::stream::resolve(&id)?;
-                let _ = utx.send((id.clone(), Ok(u.clone())));
-                HttpStream::open(&u)
+                let (u, s) = crate::stream::resolve_open(&id)?;
+                let _ = utx.send((id.clone(), Ok(u)));
+                Ok(s)
             })();
             let _ = tx.send(res);
             ctx.request_repaint();

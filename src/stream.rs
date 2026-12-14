@@ -68,8 +68,15 @@ fn entry(id: String, title: Option<String>, ch: Option<String>, dur: Option<f64>
 pub fn list(url: &str, msg: &dyn Fn(&str)) -> Result<OnlineList, String> {
     let tools = crate::youtube::ensure_tools(msg)?;
     msg(crate::i18n::t("Siyahı alınır…", "Getting the list…"));
-    let out = crate::youtube::ytdlp(&tools)
-        .args(["--flat-playlist", "-J", "--encoding", "utf-8", "--yes-playlist"])
+    let t = std::time::Instant::now();
+    let mut cmd = crate::youtube::ytdlp(&tools);
+    cmd.args(["--flat-playlist", "-J", "--encoding", "utf-8", "--yes-playlist"]);
+    // YouTube "Mix" (list=RD…) sonsuzdur: yt-dlp yüzlərlə səhifə gəzirdi (742 mahnı ~30 s).
+    // İlk 200 mahnı kifayətdir (~13 saat).
+    if url.contains("list=RD") {
+        cmd.args(["--lazy-playlist", "-I", ":200"]);
+    }
+    let out = cmd
         .arg(url)
         .stdin(Stdio::null())
         .output()
@@ -97,6 +104,11 @@ pub fn list(url: &str, msg: &dyn Fn(&str)) -> Result<OnlineList, String> {
             .map(|id| vec![entry(id, f.title.clone(), f.channel.clone().or(f.uploader.clone()), f.duration)])
             .unwrap_or_default(),
     };
+    crate::applog::line(&format!(
+        "siyahı: {} mahnı, {:.1}s",
+        entries.len(),
+        t.elapsed().as_secs_f32()
+    ));
     if entries.is_empty() {
         return Err(crate::i18n::t("Pleylist boşdur", "The playlist is empty").into());
     }
@@ -108,9 +120,35 @@ pub fn list(url: &str, msg: &dyn Fn(&str)) -> Result<OnlineList, String> {
 }
 
 /// Mahnının birbaşa səs linki (bir neçə saat etibarlıdır).
-pub fn resolve(id: &str) -> Result<String, String> {
+/// Sürətli yol: yalnız android_vr müştərisi, veb-səhifə və konfiqurasiya endirilmir
+/// (JavaScript/Deno lazım olmur). Bəzi videolarda alınmır — onda adi yola keçilir.
+const FAST_ARGS: [&str; 2] = [
+    "--extractor-args",
+    "youtube:player_client=android_vr;player_skip=webpage,configs",
+];
+static FAST_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sürətli yol ardıcıl 3 dəfə alınmasa, bu sessiyada daha sınanmır (vaxt itirməsin).
+pub fn fast_enabled() -> bool {
+    FAST_FAILS.load(std::sync::atomic::Ordering::Relaxed) < 3
+}
+
+pub fn fast_result(ok: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ok {
+        FAST_FAILS.store(0, Relaxed);
+    } else {
+        FAST_FAILS.fetch_add(1, Relaxed);
+    }
+}
+
+fn resolve_with(id: &str, fast: bool) -> Result<String, String> {
     let tools = crate::youtube::ensure_tools(&|_| {})?;
-    let out = crate::youtube::ytdlp(&tools)
+    let mut cmd = crate::youtube::ytdlp(&tools);
+    if fast {
+        cmd.args(FAST_ARGS);
+    }
+    let out = cmd
         .args([
             "-f",
             "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
@@ -132,6 +170,38 @@ pub fn resolve(id: &str) -> Result<String, String> {
         .find(|l| l.starts_with("http"))
         .map(String::from)
         .ok_or_else(|| crate::i18n::t("Səs linki tapılmadı", "No audio link found").into())
+}
+
+/// Linki al və dərhal aç. Əvvəl sürətli yol, alınmasa (və ya link açılmasa) adi yol.
+/// Hər mərhələnin vaxtı loga yazılır.
+pub fn resolve_open(id: &str) -> Result<(String, HttpStream), String> {
+    let t = std::time::Instant::now();
+    if fast_enabled() {
+        if let Ok(u) = resolve_with(id, true) {
+            let r = t.elapsed();
+            if let Ok(s) = HttpStream::open(&u) {
+                fast_result(true);
+                crate::applog::line(&format!(
+                    "onlayn {id}: link {:.1}s (sürətli), açılış {:.1}s",
+                    r.as_secs_f32(),
+                    (t.elapsed() - r).as_secs_f32()
+                ));
+                return Ok((u, s));
+            }
+        }
+        fast_result(false);
+    }
+    let t2 = std::time::Instant::now();
+    let u = resolve_with(id, false)?;
+    let r = t2.elapsed();
+    let s = HttpStream::open(&u)?;
+    crate::applog::line(&format!(
+        "onlayn {id}: link {:.1}s (adi; sürətli cəhd {:.1}s), açılış {:.1}s",
+        r.as_secs_f32(),
+        (t2 - t).as_secs_f32(),
+        (t2.elapsed() - r).as_secs_f32()
+    ));
+    Ok((u, s))
 }
 
 /// Qabaqcadan alınmaqda olan linklər. Play basılanda link hələ alınırsa, ikinci yt-dlp
@@ -185,7 +255,12 @@ pub fn resolve_many(ids: &[String], each: impl Fn(String, Result<String, String>
     let mut left: Vec<String> = ids.to_vec();
     let run = |left: &mut Vec<String>| -> Result<(), String> {
         let tools = crate::youtube::ensure_tools(&|_| {})?;
-        let mut child = crate::youtube::ytdlp(&tools)
+        let t = std::time::Instant::now();
+        let mut base = crate::youtube::ytdlp(&tools);
+        if fast_enabled() {
+            base.args(FAST_ARGS);
+        }
+        let mut child = base
             .args([
                 "-f",
                 "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
@@ -207,6 +282,10 @@ pub fn resolve_many(ids: &[String], each: impl Fn(String, Result<String, String>
                 if let Some((id, u)) = line.trim().split_once(' ') {
                     if u.starts_with("http") {
                         finish_pending(id, Some(u));
+                        crate::applog::line(&format!(
+                            "qabaqcadan {id}: {:.1}s",
+                            t.elapsed().as_secs_f32()
+                        ));
                         left.retain(|x| x != id);
                         each(id.to_string(), Ok(u.to_string()));
                     }
