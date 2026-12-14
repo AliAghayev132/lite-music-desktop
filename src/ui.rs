@@ -1533,7 +1533,10 @@ fn online_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
             egui::TextEdit::singleline(&mut app.yt_url)
                 .background_color(SURFACE2)
                 .hint_text(t("YouTube pleylist və ya video linki…", "YouTube playlist or video link…"))
-                .desired_width((ui.available_width() - 250.0).max(160.0))
+                // Dinlə + Yenilə + Sil (təsdiqdə "Əminsən? Sil") üçün yer
+                .desired_width(
+                    (ui.available_width() - if app.s.online.is_some() { 420.0 } else { 130.0 }).max(160.0),
+                )
                 .margin(Margin::symmetric(10, 10)),
         );
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
