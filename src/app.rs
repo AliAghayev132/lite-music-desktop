@@ -115,6 +115,10 @@ pub struct App {
     url_pending: HashSet<String>,
     /// Onlayn siyahıda mausun üstündə olduğu mahnı (linki qabaqcadan almaq üçün)
     hover: Option<(String, Instant, bool)>,
+    /// "Sil" düyməsinə ilk basış (təsdiq üçün 3 s)
+    pub online_confirm: Option<Instant>,
+    /// Yeni siyahı gələndə siyahı yuxarıdan göstərilsin
+    pub online_scroll_top: bool,
     /// Açılışda bərpa olunan onlayn mahnı: şəbəkəyə yalnız "Oynat" basılanda gedilir
     lazy: Option<(String, f64)>,
     /// Onlayn pleylist yüklənərkən vəziyyət mətni
@@ -253,6 +257,8 @@ impl App {
             url_rx,
             url_pending: HashSet::new(),
             hover: None,
+            online_confirm: None,
+            online_scroll_top: false,
             lazy: None,
             online_busy: None,
             online_rx: None,
@@ -935,6 +941,39 @@ impl App {
         }
     }
 
+    /// Onlayn siyahını sil: siyahı, növbədəki onlayn mahnılar və (çalırsa) cari onlayn mahnı.
+    pub fn clear_online(&mut self) {
+        self.s.online = None;
+        self.online_confirm = None;
+        self.prune_online_queue(&HashSet::new(), false);
+        self.rebuild_online();
+        self.mark_dirty();
+        self.notify(crate::i18n::t("Onlayn siyahı silindi", "Online list removed").into());
+    }
+
+    /// Növbədən `keep`-də olmayan YouTube mahnılarını çıxar. `keep_current` = cari mahnı
+    /// çalırsa saxla (siyahı yenilənəndə musiqi kəsilməsin).
+    fn prune_online_queue(&mut self, keep: &HashSet<String>, keep_current: bool) {
+        let cur = self.current.clone();
+        let cur_online = cur.as_deref().map(crate::stream::is_online).unwrap_or(false);
+        let drop_cur = cur_online && !keep_current && !cur.as_ref().map(|c| keep.contains(c)).unwrap_or(false);
+        self.s.queue.retain(|r| {
+            !crate::stream::is_online(r) || keep.contains(r) || (!drop_cur && Some(r) == cur.as_ref())
+        });
+        if drop_cur {
+            self.stream_job = None;
+            self.engine.stop();
+            self.current = None;
+            self.s.queue_pos = 0;
+            self.update_media();
+        } else {
+            self.s.queue_pos = cur
+                .and_then(|c| self.s.queue.iter().position(|r| *r == c))
+                .unwrap_or(0);
+        }
+        self.online_scroll_top = true;
+    }
+
     /// Onlayn pleylistin mahnıları sırası ilə.
     pub fn online_rels(&self) -> Vec<String> {
         self.s
@@ -978,7 +1017,12 @@ impl App {
                     match res {
                         Ok(list) => {
                             let n = list.entries.len();
+                            // Yeni link köhnə siyahını əvəz edir: köhnə siyahının mahnıları
+                            // növbədən də çıxır (çalan mahnı yalnız yeniləmədə saxlanır)
+                            let keep: HashSet<String> =
+                                list.entries.iter().map(|e| format!("yt:{}", e.id)).collect();
                             self.s.online = Some(list);
+                            self.prune_online_queue(&keep, !play);
                             self.rebuild_online();
                             self.mark_dirty();
                             self.search.clear();

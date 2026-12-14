@@ -1550,6 +1550,26 @@ fn online_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
             {
                 app.open_online(&url, false);
             }
+            let armed = app
+                .online_confirm
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(3))
+                .unwrap_or(false);
+            let label = if armed { t("Əminsən? Sil", "Sure? Remove") } else { t("Sil", "Remove") };
+            if button(ui, label, false)
+                .on_hover_text(t(
+                    "Onlayn siyahını və növbədəki onlayn mahnıları sil",
+                    "Remove the online list and its songs from the queue",
+                ))
+                .clicked()
+                && !app.online_loading()
+            {
+                if armed {
+                    app.clear_online();
+                } else {
+                    app.online_confirm = Some(std::time::Instant::now());
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(3));
+                }
+            }
         }
     });
     if go {
@@ -1596,8 +1616,11 @@ fn online_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
     let playing = app.is_playing();
     let current = app.current.clone();
     let root = app.s.music_dir.clone();
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
+    let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+    if std::mem::take(&mut app.online_scroll_top) {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area
         .show_rows(ui, ROW_H, rels.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for k in range {
