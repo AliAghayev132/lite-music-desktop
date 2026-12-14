@@ -113,6 +113,8 @@ pub struct App {
     url_tx: Sender<(String, Result<String, String>)>,
     url_rx: Receiver<(String, Result<String, String>)>,
     url_pending: HashSet<String>,
+    /// Onlayn siyahıda mausun üstündə olduğu mahnı (linki qabaqcadan almaq üçün)
+    hover: Option<(String, Instant, bool)>,
     /// Açılışda bərpa olunan onlayn mahnı: şəbəkəyə yalnız "Oynat" basılanda gedilir
     lazy: Option<(String, f64)>,
     /// Onlayn pleylist yüklənərkən vəziyyət mətni
@@ -250,6 +252,7 @@ impl App {
             url_tx,
             url_rx,
             url_pending: HashSet::new(),
+            hover: None,
             lazy: None,
             online_busy: None,
             online_rx: None,
@@ -983,6 +986,15 @@ impl App {
                             if play {
                                 let rels = self.online_rels();
                                 self.play_list(rels, 0);
+                            } else {
+                                // "Oynat" basılanda ilk mahnı gözlətməsin
+                                let ids = self
+                                    .online_rels()
+                                    .iter()
+                                    .take(2)
+                                    .filter_map(|r| crate::stream::video_id(r).map(String::from))
+                                    .collect();
+                                self.prefetch_ids(ids);
                             }
                             self.notify(format!("{n} {}", crate::i18n::t("mahnı — onlayn", "songs — online")));
                         }
@@ -1115,6 +1127,28 @@ impl App {
             .skip(from)
             .take(6)
             .filter_map(|r| crate::stream::video_id(r).map(String::from))
+            .collect();
+        self.prefetch_ids(ids);
+    }
+
+    /// Siyahıda mahnının üstündə ~0.35 s dayananda linkini qabaqcadan al:
+    /// klikləyəndə yt-dlp gözlənilmir.
+    pub fn hover_prefetch(&mut self, rel: &str) {
+        let Some(id) = crate::stream::video_id(rel).map(String::from) else { return };
+        match &mut self.hover {
+            Some((r, t, done)) if r == rel => {
+                if !*done && t.elapsed() >= Duration::from_millis(350) {
+                    *done = true;
+                    self.prefetch_ids(vec![id]);
+                }
+            }
+            _ => self.hover = Some((rel.to_string(), Instant::now(), false)),
+        }
+    }
+
+    fn prefetch_ids(&mut self, ids: Vec<String>) {
+        let ids: Vec<String> = ids
+            .into_iter()
             .filter(|id| self.cached_url(id).is_none() && !self.url_pending.contains(id))
             .collect();
         if ids.is_empty() {

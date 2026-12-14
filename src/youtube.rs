@@ -238,7 +238,31 @@ pub fn ensure_tools(msg: &dyn Fn(&str)) -> Result<Tools, String> {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tools_dir();
-    let ytdlp = dir.join(exe("yt-dlp"));
+    let mut ytdlp = dir.join(exe("yt-dlp"));
+    // Windows: açılmış (yt-dlp_win.zip) versiya — tək fayllı exe hər işə salmada özünü
+    // %TEMP%-ə açır və bu hər mahnıya bir neçə saniyə əlavə edirdi.
+    if cfg!(windows) {
+        if let Some(p) = unpacked_ytdlp(&dir) {
+            if stale(&dir.join("yt-dlp-win.checked")) {
+                mark_checked(&dir.join("yt-dlp-win.checked"));
+                install_unpacked_bg(dir.clone());
+            }
+            return Ok(Tools { ytdlp: p, deno: ensure_deno(&dir, msg)? });
+        }
+        if !ytdlp.exists() {
+            msg("yt-dlp…");
+            if install_unpacked(&dir).is_ok() {
+                if let Some(p) = unpacked_ytdlp(&dir) {
+                    mark_checked(&dir.join("yt-dlp-win.checked"));
+                    return Ok(Tools { ytdlp: p, deno: ensure_deno(&dir, msg)? });
+                }
+            }
+        } else {
+            // Köhnə tək fayllı exe hələlik işləsin, açılmış versiya arxa planda gəlsin
+            install_unpacked_bg(dir.clone());
+        }
+        ytdlp = dir.join(exe("yt-dlp"));
+    }
     if !ytdlp.exists() {
         msg("yt-dlp…");
         let url = format!(
@@ -262,7 +286,86 @@ pub fn ensure_tools(msg: &dyn Fn(&str)) -> Result<Tools, String> {
             });
         }
     }
-    // YouTube indi JS mühərriki tələb edir — Deno (tək fayl)
+    let deno = ensure_deno(&dir, msg)?;
+    Ok(Tools { ytdlp, deno })
+}
+
+fn unpacked_ytdlp(dir: &Path) -> Option<PathBuf> {
+    let p = dir.join("yt-dlp-win").join("yt-dlp.exe");
+    p.exists().then_some(p)
+}
+
+/// yt-dlp_win.zip-i endir və tools/yt-dlp-win qovluğuna aç. Yalnız yeni versiya varsa.
+fn install_unpacked(dir: &Path) -> Result<(), String> {
+    let latest = ureq::get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+        .header("User-Agent", "LiteMusic")
+        .call()
+        .ok()
+        .and_then(|r| r.into_body().read_to_string().ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["tag_name"].as_str().map(String::from));
+    let ver_file = dir.join("yt-dlp-win").join("VERSION");
+    if let (Some(l), Ok(cur)) = (&latest, std::fs::read_to_string(&ver_file)) {
+        if cur.trim() == l && unpacked_ytdlp(dir).is_some() {
+            return Ok(());
+        }
+    }
+    let zip = fetch(
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip",
+        &|_, _| {},
+    )?;
+    install_zip(dir, zip, latest.as_deref())
+}
+
+fn install_zip(dir: &Path, zip: Vec<u8>, latest: Option<&str>) -> Result<(), String> {
+    let tmp = dir.join("yt-dlp-win.tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    zip::ZipArchive::new(std::io::Cursor::new(zip))
+        .and_then(|mut a| a.extract(&tmp))
+        .map_err(|e| e.to_string())?;
+    // yt-dlp.exe kökdə və ya bir alt qovluqda ola bilər
+    let root = if tmp.join("yt-dlp.exe").exists() {
+        tmp.clone()
+    } else {
+        std::fs::read_dir(&tmp)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("yt-dlp.exe").exists())
+            .ok_or("yt-dlp.exe not in zip")?
+    };
+    if let Some(l) = latest {
+        let _ = std::fs::write(root.join("VERSION"), l);
+    }
+    let dst = dir.join("yt-dlp-win");
+    let old = dir.join("yt-dlp-win.old");
+    let _ = std::fs::remove_dir_all(&old);
+    if dst.exists() {
+        // İşləyən yt-dlp varsa Windows qovluğu dəyişməyə icazə vermir — növbəti dəfə
+        std::fs::rename(&dst, &old).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&root, &dst).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+fn install_unpacked_bg(dir: PathBuf) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = install_unpacked(&dir) {
+            crate::applog::line(&format!("yt-dlp_win yenilənmədi: {e}"));
+        }
+        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+/// YouTube indi JS mühərriki tələb edir — Deno (tək fayl)
+fn ensure_deno(dir: &Path, msg: &dyn Fn(&str)) -> Result<Option<PathBuf>, String> {
     let deno_path = dir.join(exe("deno"));
     let mut deno = None;
     if deno_path.exists() {
@@ -281,7 +384,7 @@ pub fn ensure_tools(msg: &dyn Fn(&str)) -> Result<Tools, String> {
         write_exec(&deno_path, &b)?;
         deno = Some(deno_path);
     }
-    Ok(Tools { ytdlp, deno })
+    Ok(deno)
 }
 
 /// Son yoxlamadan 7 gün keçibmi. Vaxt faylın İÇİNDƏ saxlanılır: Windows boş faylı yenidən
@@ -709,5 +812,22 @@ mod tests {
         // nəticədə qara zolaq qalmamalıdır
         let top: u32 = (0..600).map(|x| out.get_pixel(x, 2)[0] as u32).sum::<u32>() / 600;
         assert!(top > 60, "top row still dark: {top}");
+    }
+}
+
+#[cfg(test)]
+mod unpacked_tests {
+    #[test]
+    fn installs_zip_and_replaces_old() {
+        let Ok(zip) = std::fs::read("/tmp/ytzip/y.zip") else { return };
+        let d = std::env::temp_dir().join("lm-ytwin-test");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        super::install_zip(&d, zip.clone(), Some("v1")).unwrap();
+        assert!(super::unpacked_ytdlp(&d).is_some());
+        assert!(d.join("yt-dlp-win/_internal").is_dir());
+        super::install_zip(&d, zip, Some("v2")).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("yt-dlp-win/VERSION")).unwrap(), "v2");
+        assert!(!d.join("yt-dlp-win.tmp").exists() && !d.join("yt-dlp-win.old").exists());
     }
 }

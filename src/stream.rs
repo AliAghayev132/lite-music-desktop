@@ -15,6 +15,8 @@ use std::time::Duration;
 
 /// Bir Range sorğusunun ölçüsü. YouTube böyük tək sorğuları yavaşladır.
 const CHUNK: u64 = 1024 * 1024;
+/// İlk sorğu kiçik: səs daha tez başlasın (YouTube-da ~16 s səs)
+const FIRST: u64 = 256 * 1024;
 
 pub fn is_online(rel: &str) -> bool {
     rel.starts_with("yt:")
@@ -258,7 +260,7 @@ pub struct HttpStream {
 impl HttpStream {
     /// İlk hissəni endirir (ölçünü öyrənmək üçün), qalanını arxa axına verir.
     pub fn open(url: &str) -> Result<HttpStream, String> {
-        let (first, len) = get_range(url, 0, CHUNK - 1)?;
+        let (first, len) = get_range(url, 0, FIRST - 1)?;
         let shared = Arc::new(Shared {
             buf: Mutex::new(Buf {
                 done: first.len() as u64 >= len,

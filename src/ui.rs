@@ -1612,6 +1612,10 @@ fn online_view(ui: &mut Ui, app: &mut App, q: &str, acts: &mut Vec<Act>) {
                             .map(|p| p.x > resp.rect.right() - 48.0)
                             .unwrap_or(false)
                     });
+                if resp.hovered() && !is_cur {
+                    app.hover_prefetch(&rel);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+                }
                 if resp.double_clicked() || (resp.clicked() && !more) {
                     let start = all.iter().position(|r| *r == rel).unwrap_or(0);
                     acts.push(Act::Play(all.clone(), start));
